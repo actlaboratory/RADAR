@@ -24,6 +24,7 @@ from views import versionDialog
 from views import premium
 from views import premiumLoginDialog
 from views import premiumBrowserLoginDialog
+from views import premiumAccountDialog
 from views import programmanager
 from views import radioManager
 from views import recordingHandler
@@ -169,6 +170,7 @@ class Menu(BaseMenu):
 			"OPTION_KEY_CONFIG": self.parent.events.keyConfig,
 			"OPTION_STARTUP": self.parent.events.registerStartup,
 			"OPTION_PREMIUM_LOGIN": self.parent.events.premiumLogin,
+			"OPTION_PREMIUM_ACCOUNT": self.parent.events.premiumAccount,
 		})
 
 		self.RegisterMenuCommand(self.hHelpMenu, {
@@ -539,6 +541,16 @@ class Events(BaseEvents):
 		if not radio_manager.has_last_timefree_request():
 			return
 
+		# 停止したあとに配信期間を過ぎた・ログアウトや契約の変更でタイムフリー30が使えなくなった場合
+		station_id, start_dt = radio_manager.get_last_timefree_program()
+		if start_dt is not None:
+			try:
+				programmanager.check_timefree_program(station_id, start_dt)
+			except premium.TimefreeUnavailable as e:
+				self.log.info(f"last timefree program is no longer available: reason={e.kind}")
+				errorDialog(e.message, self.parent.hFrame)
+				return
+
 		if radio_manager.is_live_playing():
 			result = yesNoDialog(
 				_("確認"),
@@ -702,6 +714,15 @@ class Events(BaseEvents):
 			return
 		self._complete_premium_login(method, mail, password, save, None)
 
+	def premiumAccount(self, event):
+		"""radikoアカウント情報（ログイン状態・契約プラン）を表示する"""
+		d = premiumAccountDialog.Dialog()
+		d.Initialize()
+		d.Show()
+		if d.request_login_toggle:
+			# ダイアログの[ログイン]・[ログアウト]は、メニューの項目と同じ処理を行う
+			wx.CallAfter(self.premiumLogin, None)
+
 	def _run_in_background(self, work, on_done, name):
 		"""work() を別スレッドで実行し、on_done(例外または None) を UI スレッドで呼ぶ"""
 		def run():
@@ -748,6 +769,8 @@ class Events(BaseEvents):
 	def _notify_areafree_enabled(self):
 		"""ログイン後、放送局一覧を作り直し終えたときに呼ばれる"""
 		message = _("エリアフリーが有効になりました。全国の放送局を聴取できます。")
+		if premium.session.has_timefree30():
+			message += "\n" + _("ダブルプラン（エリアフリー＋タイムフリー30）のため、過去30日間の番組を聴き逃しで再生・録音できます。")
 		if self._refresh_program_cache_scope():
 			message += "\n" + _("番組検索用に全国の番組データをバックグラウンドで取得します。完了までしばらく時間がかかります。")
 		dialog(_("ログイン"), message)
@@ -801,6 +824,13 @@ class Events(BaseEvents):
 			premium.clear_saved_session(config)
 			config.write()
 			errorDialog(_("radikoプレミアムのセッションが切れました。再度ログインを行ってください。\nお住まいのエリアの放送局一覧に戻ります。エリアフリーを使うには、オプションメニューからログインしてください。"))
+			return
+		if error is not None and error.kind == premium.PremiumAuthError.NOT_AREAFREE:
+			# 契約状況を確認し直したところ、エリアフリーの契約がなくなっていた（プランの変更・解約など）
+			errorDialog(
+				_("radikoプレミアムの契約状況を確認したところ、エリアフリーが有効になっていませんでした。お住まいのエリアの放送局一覧に戻ります。")
+				+ "\n\n" + premium.describe_auth_error(error)
+			)
 			return
 		errorDialog(_("radikoプレミアムのログインが無効になりました。お住まいのエリアの放送局一覧に戻ります。\nエリアフリーを使うには、オプションメニューから再度ログインしてください。"))
 

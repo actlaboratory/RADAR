@@ -6,6 +6,7 @@ from views import token
 import views.ViewCreator
 from views import programmanager
 from views import programdetail
+from views import premium
 from logging import getLogger
 from views.baseDialog import *
 import tcutil
@@ -30,6 +31,8 @@ class ShowSchedule(BaseDialog):
         self.pfmlst = []
         self.stlst = []
         self.enlst = []
+        # 番組ごとの、聴き逃しで配信されないことを示す値（番組表の ts_in_ng など）
+        self.nglst = []
         self.lst = None
         self.date_values = []
         self._default_date_values = []
@@ -81,7 +84,7 @@ class ShowSchedule(BaseDialog):
         self.cmb.Bind(wx.EVT_COMBOBOX, self.show_programlist)
         row_creator.AddSpace(20)
         self.show_past_chk = row_creator.checkbox(
-            _("過去1週間の日付を表示"),
+            self._past_dates_label(),
             event=self.onTogglePastProgramDates
         )
         self.show_past_chk.SetValue(constants.SHOW_PAST_WEEK_DATES_DEFAULT)
@@ -94,10 +97,17 @@ class ShowSchedule(BaseDialog):
             return now.date() - datetime.timedelta(days=1)
         return now.date()
 
+    def _past_dates_label(self):
+        """過去の日付を表示するチェックボックスの表記。聴き逃しで聴ける期間（契約プランで変わる）に合わせる"""
+        if premium.session.get_timefree_days() == premium.TIMEFREE30_DAYS:
+            return _("過去30日間の日付を表示")
+        return _("過去1週間の日付を表示")
+
     def _build_past_dates(self):
         base_date = self._get_radio_base_date()
         past_dates = []
-        for days in range(7, 0, -1):
+        # ダブルプラン（タイムフリー30）なら過去30日、それ以外は過去7日
+        for days in range(premium.session.get_timefree_days(), 0, -1):
             d = base_date - datetime.timedelta(days=days)
             date_str = f"{d.year}/{d.month}/{d.day}"
             if date_str not in self._default_date_values:
@@ -125,6 +135,11 @@ class ShowSchedule(BaseDialog):
 
     def onTogglePastProgramDates(self, event):
         include_past = self.show_past_chk.GetValue()
+        # ダイアログを開いたあとにログイン・ログアウトや契約の確認があった場合に合わせる
+        label = self._past_dates_label()
+        if self.show_past_chk.GetLabel() != label:
+            self.show_past_chk.SetLabel(label)
+            self.panel.Layout()
         self._rebuild_date_values(include_past)
         self.show_programlist(focus_program_list=False)
 
@@ -152,6 +167,7 @@ class ShowSchedule(BaseDialog):
         self.pfmlst.clear()
         self.stlst.clear()
         self.enlst.clear()
+        self.nglst.clear()
         # 番組表の取得（通信）は別スレッドで行い、待つ間も画面を止めない。
         # 日付を続けて切り替えたときは最後の日付だけ取得・表示する
         self._listing_request += 1
@@ -196,6 +212,7 @@ class ShowSchedule(BaseDialog):
                 progs.get_ftl(),
                 progs.get_tol(),
                 progs.getDescriptions(), #番組の説明
+                progs.get_timefree_ng_flags(),
             )
         except Exception as e:
             self.log.error(f"Failed to retrieve program listing: {e!r}")
@@ -211,8 +228,11 @@ class ShowSchedule(BaseDialog):
                 return
         except RuntimeError:
             return
-        title, pfm, program_ftl, program_tol, description = listing
-        for t,p,ftl,tol,d in zip(title,pfm,program_ftl,program_tol, description):
+        title, pfm, program_ftl, program_tol, description, ng_flags = listing
+        if len(ng_flags) != len(title):
+            # 番組の数と合わないときは使わない（配信されているかはサーバーの応答で判断する）
+            ng_flags = [None] * len(title)
+        for t,p,ftl,tol,d,ng in zip(title,pfm,program_ftl,program_tol, description, ng_flags):
             self.lst.Append((t,p, ftl[:2]+":"+ftl[2:4],tol[:2]+":"+tol[2:4]), )
             if d:
                 self.dsclst.append(re.sub(re.compile('<.*?>'), '', d))
@@ -225,6 +245,7 @@ class ShowSchedule(BaseDialog):
                 self.pfmlst.append("")
             self.stlst.append(ftl[:2]+":"+ftl[2:4])
             self.enlst.append(tol[:2]+":"+tol[2:4])
+            self.nglst.append(ng)
 
         if focus_program_list:
             wx.CallAfter(self._ensure_first_program_row_focused)
