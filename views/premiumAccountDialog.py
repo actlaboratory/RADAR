@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 # radiko アカウント情報ダイアログ
 #
-# ログイン状態・ログイン方法・契約プラン・聴き逃しで聴ける期間を表示する。
-# radiko のウェブサイトでプランを変更したときに、ログインし直さずに契約状況を確認し直せる。
+# ログイン状態・契約プラン・聴き逃しで聴ける期間を表示する。
+# radiko のウェブサイトでプランを変更したときに、ログインし直さずに最新の情報に更新できる。
 
 import threading
 
@@ -31,12 +31,8 @@ def build_account_rows(info, auto_login):
 		return rows
 
 	rows.append((_("ログイン状態"), _("ログイン中")))
-	if info.get("method") == premium.METHOD_PASSWORD:
-		rows.append((_("ログイン方法"), _("メールアドレスとパスワード")))
-		if info.get("mail"):
-			rows.append((_("メールアドレス"), info["mail"]))
-	else:
-		rows.append((_("ログイン方法"), _("ブラウザ")))
+	if info.get("mail"):
+		rows.append((_("メールアドレス"), info["mail"]))
 	if info.get("plan_verified"):
 		rows.append((_("契約プラン"), premium.describe_plan(info.get("plan"))))
 	else:
@@ -48,14 +44,14 @@ def build_account_rows(info, auto_login):
 		rows.append((_("聴き逃しで聴ける期間"), _("過去7日間")))
 	rows.append((_("起動時の自動ログイン"), _("有効") if auto_login else _("無効")))
 	rows.append((_("ログインした日時"), _format_datetime(info.get("logged_in_at"))))
-	rows.append((_("契約状況を確認した日時"), _format_datetime(info.get("plan_checked_at"))))
+	rows.append((_("最終更新日時"), _format_datetime(info.get("plan_checked_at"))))
 	return rows
 
 
 class Dialog(BaseDialog):
 	def __init__(self):
 		super().__init__("premiumAccountDialog")
-		# 契約状況の確認の通信中は True
+		# 最新の情報への更新の通信中は True
 		self._refreshing = False
 		# ダイアログを閉じたあと、ログイン・ログアウトを始めるか
 		self.request_login_toggle = False
@@ -73,12 +69,12 @@ class Dialog(BaseDialog):
 		self.lst.InsertColumn(0, _("項目"), width=200)
 		self.lst.InsertColumn(1, _("内容"), width=420)
 		self.creator.staticText(
-			_("radikoのウェブサイトでプランを変更した場合は、[契約状況を再確認]を押すと反映されます。\n反映されない場合は、いったんログアウトしてから、再度ログインしてください。"),
+			_("radikoのウェブサイトでプランを変更した場合は、[最新の情報に更新]を押すと反映されます。\n反映されない場合は、いったんログアウトしてから、再度ログインしてください。"),
 			x=640,
 		)
 
 		self.creator = views.ViewCreator.ViewCreator(self.viewMode, self.panel, self.sizer, wx.HORIZONTAL, 20, style=wx.ALIGN_RIGHT)
-		self.bRefresh = self.creator.button(_("契約状況を再確認(&R)"), self.refresh)
+		self.bRefresh = self.creator.button(_("最新の情報に更新(&R)"), self.refresh)
 		self.bLogin = self.creator.button(self._login_button_label(), self.loginToggle)
 		self.bClose = self.creator.closebutton(_("閉じる"))
 		self.bClose.SetDefault()
@@ -117,14 +113,14 @@ class Dialog(BaseDialog):
 
 	def refresh(self, event):
 		if self._refreshing:
-			self.app.say(_("確認しています"), interrupt=True)
+			self.app.say(_("更新しています"), interrupt=True)
 			return
 		if not premium.session.is_areafree():
 			self.update_view()
 			return
 		# 通信には最大で十数秒かかるため、別スレッドで行い画面を止めない
 		self._refreshing = True
-		self.app.say(_("契約状況を確認しています"), interrupt=True)
+		self.app.say(_("最新の情報に更新しています"), interrupt=True)
 		before = premium.session.get_plan()
 		threading.Thread(target=self._refresh_worker, args=(before,), name="PremiumPlanRefresh", daemon=True).start()
 
@@ -145,7 +141,7 @@ class Dialog(BaseDialog):
 			return
 		self.update_view()
 		if error is None:
-			message = _("契約状況を確認しました。%(plan)s") % {"plan": premium.describe_plan(plan)}
+			message = _("最新の情報に更新しました。契約プラン: %(plan)s") % {"plan": premium.describe_plan(plan)}
 			if before != plan:
 				message += "\n" + describe_plan_change(plan)
 				simpleDialog.dialog(_("契約状況"), message, self.wnd)
@@ -158,14 +154,14 @@ class Dialog(BaseDialog):
 			# セッションは無効化され、メイン画面がその旨を知らせて放送局一覧を作り直す
 			return
 		if isinstance(error, premium.PremiumAuthError):
-			simpleDialog.errorDialog(_("契約状況を確認できませんでした。") + "\n" + premium.describe_auth_error(error), self.wnd)
+			simpleDialog.errorDialog(_("最新の情報に更新できませんでした。") + "\n" + premium.describe_auth_error(error), self.wnd)
 			return
 		self.log.error(f"Unexpected error during premium plan refresh: {error!r}")
-		simpleDialog.errorDialog(_("契約状況を確認できませんでした。") + f"\n{error}", self.wnd)
+		simpleDialog.errorDialog(_("最新の情報に更新できませんでした。") + f"\n{error}", self.wnd)
 
 	def loginToggle(self, event):
 		if self._refreshing:
-			self.app.say(_("確認しています"), interrupt=True)
+			self.app.say(_("更新しています"), interrupt=True)
 			return
 		# ログイン・ログアウトはメイン画面の処理で行う（ダイアログを閉じてから始める）
 		self.request_login_toggle = True
