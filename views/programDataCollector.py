@@ -3,11 +3,15 @@
 
 import threading
 import datetime
+import gzip
 import time
+import zlib
 from logging import getLogger
 import lxml.etree as ET
 import requests
+import urllib3
 import constants
+from views import premium
 from views import programmanager
 from views import radioManager
 from views.programCacheManager import ProgramCacheManager
@@ -15,6 +19,10 @@ from views.programCacheManager import ProgramCacheManager
 # 1放送局分の約2週間（過去7日〜6日先）を1リクエストで返す
 WEEKLY_PROGRAM_URL = programmanager.RADIKO_API_BASE + "/program/station/weekly/{station_id}.xml"
 DATE_PROGRAM_URL = programmanager.RADIKO_API_BASE + "/program/station/date/{date}/{station_id}.xml"
+# 同じ内容を gzip で圧縮して返す API。通信量が約6分の1になる（週間 約700KB → 約110KB、1日分 約50KB → 約8KB）。
+# radiko.jp/v3 は圧縮しないため、こちらを先に使い、使えないときだけ上の URL で取り直す
+COMPRESSED_WEEKLY_PROGRAM_URL = programmanager.RADIKO_PROGRAM_API_BASE + "/weekly/{station_id}.xml"
+COMPRESSED_DATE_PROGRAM_URL = programmanager.RADIKO_PROGRAM_API_BASE + "/date/{date}/station/{station_id}.xml"
 
 # radiko への負荷を抑えるため、リクエストの間隔を最低これだけ空ける
 REQUEST_INTERVAL_SEC = 1.0
@@ -38,6 +46,14 @@ OUTCOME_NOT_STARTED = "not_started"  # 局一覧が無い・打ち切り後の�
 
 # 放送局ごとの収集済みマーカー（値は収集時のラジオ基準日）。中断後の再開時に取得済みの局を飛ばす
 COLLECTED_KEY_PREFIX = "collected:"
+
+# タイムフリー30（ダブルプラン）用に、8〜30日前の番組を補う収集の結果を通知する件数の目安。
+# 毎日起動していれば補う日付はほとんど無い（7日前だった日付は前日までに週間APIで取得済み）ため、
+# 少ないときは通知しない
+BACKFILL_NOTIFY_THRESHOLD = 30
+# 圧縮 API で取れず、従来の API では取れたことがこの回数続いたら、その収集の間は圧縮 API を使わない
+# （1回の 404 などで切り替えると、残りすべてが圧縮なしになって通信量が増えるため）
+COMPRESSED_API_MAX_MISSES = 3
 
 # 収集を打ち切った後の待機期限（time.monotonic 基準）。収集器のインスタンスをまたいで共有する
 _cooldown_lock = threading.Lock()
@@ -67,7 +83,14 @@ class ProgramDataCollector:
         self._last_request_at = 0.0
         # 1回の収集で送ったリクエスト数と開始時刻（ログ用。再試行も1回と数える）
         self._request_count = 0
+        # 1回の収集で受け取ったバイト数（圧縮されていれば圧縮後の大きさ。ログ用）
+        self._received_bytes = 0
         self._collection_started_at = 0.0
+        # 圧縮 API が使えなかったら、その収集の間は従来の API だけを使う
+        self._compressed_api_unavailable = False
+        self._compressed_api_misses = 0
+        # 週間の収集が始まるまで、タイムフリー30の補完を止めておく（長い補完が週間の収集を待たせないため）
+        self._backfill_paused = threading.Event()
         # 直近の collect_weekly_data の結果と、取得に失敗した局数
         self.last_outcome = None
         self.last_failed_count = 0
@@ -94,11 +117,76 @@ class ProgramDataCollector:
 
     def _reset_request_stats(self):
         self._request_count = 0
+        self._received_bytes = 0
         self._collection_started_at = time.monotonic()
 
     def _request_stats(self):
         elapsed = time.monotonic() - self._collection_started_at
-        return f"{self._request_count} requests in {elapsed:.1f}s"
+        return f"{self._request_count} requests, {self._received_bytes / 1024 / 1024:.1f}MB received in {elapsed:.1f}s"
+
+    def _get(self, url):
+        """GET して (応答, 本文) を返す。本文は展開したもの。
+
+        通信量を正確に数えるため、圧縮されたままの本文を読んでから自分で展開する
+        （圧縮した応答は Content-Length が無く、requests からは展開後の大きさしか分からないため）。
+        """
+        headers = {"User-Agent": constants.BROWSER_USER_AGENT, "Accept-Encoding": "gzip, deflate"}
+        with requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT_SEC, stream=True) as response:
+            try:
+                body = response.raw.read(decode_content=False)
+            except (urllib3.exceptions.HTTPError, OSError) as e:
+                # 本文の読み込み中の切断・タイムアウトは requests の例外にそろえ、再試行の対象にする
+                raise requests.RequestException(f"failed to read response: {e!r}")
+        self._received_bytes += len(body)
+        encoding = response.headers.get("Content-Encoding", "").strip().lower()
+        try:
+            if encoding == "gzip":
+                body = gzip.decompress(body)
+            elif encoding == "deflate":
+                try:
+                    body = zlib.decompress(body)
+                except zlib.error:
+                    body = zlib.decompress(body, -zlib.MAX_WBITS)
+        except (OSError, EOFError, zlib.error) as e:
+            raise requests.RequestException(f"failed to decode {encoding} response: {e}")
+        return response, body
+
+    def _fetch_program_xml(self, compressed_url, fallback_url):
+        """番組表 XML を圧縮 API から取得し、使えなければ従来の API で取り直す"""
+        if self._compressed_api_unavailable:
+            return self._fetch_xml(fallback_url)
+        try:
+            root = self._fetch_xml(compressed_url)
+        except RequestFailed as e:
+            # 再試行しても応答が無い。圧縮 API のサーバーの不調とみなし、この収集の間は使わない
+            self.log.warning(f"Compressed program API failed ({e}); using {programmanager.RADIKO_API_BASE}")
+            self._compressed_api_unavailable = True
+            return self._fetch_xml(fallback_url)
+        if root is not None:
+            self._compressed_api_misses = 0
+            return root
+        root = self._fetch_xml(fallback_url)
+        if root is not None:
+            # 従来の API では取れた。続くようなら圧縮 API の仕様変更とみなす
+            self._compressed_api_misses += 1
+            if self._compressed_api_misses >= COMPRESSED_API_MAX_MISSES:
+                self.log.warning(
+                    f"Compressed program API missed {self._compressed_api_misses} times in a row; "
+                    f"using {programmanager.RADIKO_API_BASE} for the rest of this collection"
+                )
+                self._compressed_api_unavailable = True
+        return root
+
+    def _reset_compressed_api_state(self):
+        self._compressed_api_unavailable = False
+        self._compressed_api_misses = 0
+
+    def pause_backfill(self):
+        """タイムフリー30の補完を止める（週間の収集を始める前に呼ぶ）"""
+        self._backfill_paused.set()
+
+    def resume_backfill(self):
+        self._backfill_paused.clear()
 
     def _in_cooldown(self):
         with _cooldown_lock:
@@ -134,13 +222,13 @@ class ProgramDataCollector:
             retry_after = 0
             self._request_count += 1
             try:
-                response = requests.get(url, headers={"User-Agent": constants.BROWSER_USER_AGENT}, timeout=REQUEST_TIMEOUT_SEC)
+                response, body = self._get(url)
             except requests.RequestException as e:
                 reason = str(e)
             else:
                 if response.status_code == 200:
                     try:
-                        return ET.fromstring(response.content)
+                        return ET.fromstring(body)
                     except ET.ParseError as e:
                         self.log.warning(f"Failed to parse XML from {url}: {e}")
                         return None
@@ -183,7 +271,10 @@ class ProgramDataCollector:
 
     def _collect_station_date(self, station_id, date):
         """単一放送局・単一日付の番組を取得する。取得できなければ None"""
-        root = self._fetch_xml(DATE_PROGRAM_URL.format(date=date, station_id=station_id))
+        root = self._fetch_program_xml(
+            COMPRESSED_DATE_PROGRAM_URL.format(date=date, station_id=station_id),
+            DATE_PROGRAM_URL.format(date=date, station_id=station_id),
+        )
         if root is None:
             return None
         return self._parse_programs_by_date(root).get(date, [])
@@ -195,7 +286,10 @@ class ProgramDataCollector:
         complete は通信エラーで取れなかった日付があれば False（404 などで番組表が無い日は取り直さない）。
         週間APIの取得自体が再試行後も失敗した場合は RequestFailed を送出する。
         """
-        root = self._fetch_xml(WEEKLY_PROGRAM_URL.format(station_id=station_id))
+        root = self._fetch_program_xml(
+            COMPRESSED_WEEKLY_PROGRAM_URL.format(station_id=station_id),
+            WEEKLY_PROGRAM_URL.format(station_id=station_id),
+        )
         programs_by_date = {}
         if root is None:
             # 週間APIが使えない局は、従来どおり日付ごとに取得する
@@ -244,6 +338,7 @@ class ProgramDataCollector:
 
         self.log.info(f"Starting data collection for date {date}")
         self._reset_request_stats()
+        self._reset_compressed_api_state()
 
         try:
             # 全放送局のIDを取得
@@ -341,6 +436,7 @@ class ProgramDataCollector:
             f"for {len(pending_ids)}/{len(station_ids)} stations (force_refresh={force_refresh})"
         )
         self._reset_request_stats()
+        self._reset_compressed_api_state()
         if pending_ids and on_start:
             try:
                 on_start(len(pending_ids), len(station_ids))
@@ -407,6 +503,112 @@ class ProgramDataCollector:
         self.log.error("Weekly data collection failed for all stations")
         return False
 
+    @staticmethod
+    def timefree30_backfill_dates(base_date):
+        """タイムフリー30で補う日付（ラジオ基準日の8日前〜30日前。新しい順）"""
+        return [
+            (base_date - datetime.timedelta(days=days)).strftime('%Y%m%d')
+            for days in range(premium.TIMEFREE_DAYS + 1, premium.TIMEFREE30_DAYS + 1)
+        ]
+
+    def collect_timefree30_backfill(self, on_start=None):
+        """タイムフリー30（ダブルプラン）用に、8〜30日前の番組のうちキャッシュに無いものだけを取得する。
+
+        過去の番組表は変わらないため、一度取得した日付は取り直さない。毎日起動していれば、
+        8日前になった日付は前日までに週間APIで取得済みなので、通信は発生しない。
+        取得するのは、初めてダブルプランで使うときと、起動しなかった日がある場合の抜けだけ。
+        on_start(pending_count) は、取得するものが BACKFILL_NOTIFY_THRESHOLD 件以上あるときに通信の前に呼ぶ。
+        結果は last_outcome / last_failed_count に残す。戻り値は取得したものがあれば True。
+        """
+        self.last_outcome = OUTCOME_NOT_STARTED
+        self.last_failed_count = 0
+        if not premium.session.has_timefree30():
+            return False
+        if not self.radio_manager or not getattr(self.radio_manager, 'stid', None):
+            return False
+        if self._in_cooldown():
+            return False
+        if self._backfill_paused.is_set():
+            self.last_outcome = OUTCOME_STOPPED
+            return False
+
+        from tcutil import CalendarUtil
+        base_date = CalendarUtil().get_radio_base_datetime()
+        dates = self.timefree30_backfill_dates(base_date)
+        station_ids = list(self.radio_manager.stid.keys())
+        cached = self.cache_manager.get_cached_station_dates(dates[-1], dates[0])
+        # 日付を優先して新しい順に（途中で止まっても、新しい日付から検索できるように）
+        pending = [
+            (station_id, date_str)
+            for date_str in dates
+            for station_id in station_ids
+            if (station_id, date_str) not in cached
+        ]
+        if not pending:
+            self.last_outcome = OUTCOME_UP_TO_DATE
+            return False
+
+        self.log.info(
+            f"Starting timefree30 backfill: {len(pending)} station-days missing "
+            f"({len(station_ids)} stations, {dates[-1]}-{dates[0]})"
+        )
+        self._reset_request_stats()
+        self._reset_compressed_api_state()
+        if on_start and len(pending) >= BACKFILL_NOTIFY_THRESHOLD:
+            try:
+                on_start(len(pending))
+            except Exception as e:
+                self.log.warning(f"on_start callback failed: {e}")
+
+        collected = 0
+        failed = 0
+        consecutive_failures = 0
+        try:
+            for index, (station_id, date_str) in enumerate(pending, start=1):
+                if not premium.session.has_timefree30():
+                    # 収集中にログアウト・プラン変更があった
+                    self.log.info("timefree30 is no longer available; stopping backfill")
+                    break
+                if self._backfill_paused.is_set():
+                    # 週間の収集を先に行う。残りは週間の収集のあとに続きから取得する
+                    self.log.info(f"Timefree30 backfill paused for weekly collection ({self._request_stats()})")
+                    self.last_outcome = OUTCOME_STOPPED
+                    return collected > 0
+                station_name = self._get_station_name(station_id)
+                self._report_progress(
+                    index,
+                    len(pending),
+                    _("%(date)s %(station)s を取得中") % {"date": date_str, "station": station_name},
+                )
+                try:
+                    programs = self._collect_station_date(station_id, date_str)
+                except RequestFailed as e:
+                    self.log.warning(f"Failed to backfill {station_id} on {date_str}: {e}")
+                    failed += 1
+                    consecutive_failures += 1
+                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                        self._start_cooldown()
+                        self.last_outcome = OUTCOME_ABORTED
+                        self.last_failed_count = len(pending) - collected
+                        return collected > 0
+                    continue
+                consecutive_failures = 0
+                if programs:
+                    self.cache_manager.replace_station_programs(station_id, station_name, {date_str: programs})
+                else:
+                    # 番組の無い日（放送休止・404 など）も、取り直さないよう記録する
+                    self.cache_manager.mark_station_date_empty(station_id, date_str)
+                collected += 1
+        except CollectionAborted:
+            self.log.info(f"Timefree30 backfill stopped ({self._request_stats()})")
+            self.last_outcome = OUTCOME_STOPPED
+            return collected > 0
+
+        self.log.info(f"Timefree30 backfill finished: {collected} collected, {failed} failed ({self._request_stats()})")
+        self.last_failed_count = failed
+        self.last_outcome = OUTCOME_PARTIAL if failed else OUTCOME_COMPLETED
+        return collected > 0
+
     def _format_time(self, time_str):
         """時間文字列をフォーマット"""
         if not time_str or len(time_str) < 4:
@@ -452,7 +654,7 @@ class ProgramDataCollector:
                 self.collect_all_stations_data(tomorrow)
 
                 # 古いデータをクリーンアップ
-                self.cache_manager.cleanup_old_data(days=21)
+                self.cache_manager.cleanup_old_data()
 
                 # 次の収集まで待機
                 if self._stop_event.wait(self.collection_interval):

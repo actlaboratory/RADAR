@@ -977,7 +977,11 @@ class RadioManager:
         if not started:
             self._reset_playback_state()
             self._notify_timefree_start_finished(on_finished, False)
-            errorDialog((error_message or _("聴き逃し再生に失敗しました。")) + f"\n{reason}")
+            message = (error_message or _("聴き逃し再生に失敗しました。")) + f"\n{reason}"
+            start_dt = (self._last_timefree_request or {}).get("ft_dt")
+            if start_dt is not None and premium.is_timefree30_program(start_dt):
+                message += "\n\n" + premium.describe_timefree30_failure()
+            errorDialog(message)
             return
 
         req = self._last_timefree_request
@@ -1076,6 +1080,11 @@ class RadioManager:
     def has_last_timefree_request(self):
         """再開可能な聴き逃し再生情報があるか"""
         return self._last_timefree_request is not None
+
+    def get_last_timefree_program(self):
+        """再開できる聴き逃しの (放送局ID, 開始日時)。なければ (None, None)"""
+        req = self._last_timefree_request or {}
+        return req.get("station_id"), req.get("ft_dt")
 
     def replay_last_timefree(self):
         """最後の聴き逃し再生を再開"""

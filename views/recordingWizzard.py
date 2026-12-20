@@ -11,6 +11,7 @@ from views import showRadioProgramScheduleListBase
 import views.ViewCreator
 from views import programmanager
 from views import radioManager
+from views import premium
 import tcutil
 from recorder import (
     RECORDING_END_TIME_BUFFER,
@@ -98,6 +99,20 @@ class RecordingWizzard(showRadioProgramScheduleListBase.ShowSchedule):
             return not self._is_disposed and bool(self.wnd)
         except RuntimeError:
             return False
+
+    def _check_timefree_allowed(self, idx, start_dt):
+        """選んだ番組を聴き逃しで再生・録音できるか確かめ、できなければ理由を知らせて False を返す"""
+        ng_flags = self.nglst[idx] if 0 <= idx < len(self.nglst) else None
+        main_progs = getattr(globalVars.app.hMainView, "progs", None)
+        try:
+            programmanager.check_timefree_program(
+                self.stid, start_dt, ng_flags=ng_flags, area_id=getattr(main_progs, "area_id", None)
+            )
+        except premium.TimefreeUnavailable as e:
+            self.log.info(f"timefree not available: station={self.stid}, start={start_dt}, reason={e.kind}")
+            simpleDialog.errorDialog(e.message, self.wnd)
+            return False
+        return True
 
     def _begin_recording_preparation(self, announce_text):
         """録音の準備（通信）を始めてよいか。準備中なら知らせて False を返す"""
@@ -341,6 +356,8 @@ class RecordingWizzard(showRadioProgramScheduleListBase.ShowSchedule):
                 main_view.radio_manager.play(self.stid, self.progs, program_info=program_info)
                 self._update_timefree_button_label()
                 return
+            if not self._check_timefree_allowed(idx, start_dt):
+                return
             if hasattr(main_view, "radio_manager") and main_view.radio_manager.is_live_playing():
                 if simpleDialog.yesNoDialog(
                     _("確認"),
@@ -390,6 +407,8 @@ class RecordingWizzard(showRadioProgramScheduleListBase.ShowSchedule):
                 return
             if end_dt > now:
                 simpleDialog.errorDialog("この番組はまだ放送中のため、聴き逃し録音は開始できません。")
+                return
+            if not self._check_timefree_allowed(self.lst.GetFocusedItem(), start_dt):
                 return
 
             rh = getattr(globalVars.app.hMainView, "recording_handler", None)

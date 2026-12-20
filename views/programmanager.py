@@ -19,6 +19,8 @@ TIMEFREE_PLAYLIST_URL = "https://tf-f-rpaa-radiko.smartstream.ne.jp/tf/playlist.
 # タイムフリー配信の音声区間の長さ(秒)。区間は時刻の5秒刻みで始まる
 TIMEFREE_SEGMENT_SEC = 5
 RADIKO_API_BASE = "https://radiko.jp/v3"
+# 番組表を gzip で圧縮して返す API（内容は RADIKO_API_BASE の番組表と同じ）。通信量が約6分の1になる
+RADIKO_PROGRAM_API_BASE = "https://api.radiko.jp/program/v3"
 AREA_STATION_LIST_URL = "https://radiko.jp/v2/station/list/{area_id}.xml"
 STATION_REGION_URL = f"{RADIKO_API_BASE}/station/region/full.xml"
 
@@ -55,6 +57,30 @@ def get_area_station_ids(area_id):
     with _area_station_ids_lock:
         _area_station_ids_cache[area_id] = ids
     return ids
+
+
+def is_station_in_area(station_id, area_id):
+    """放送局がエリア内か。エリア内の局一覧が取得できなければ True（エリア内として扱う）"""
+    local_ids = get_area_station_ids(area_id)
+    return local_ids is None or station_id in local_ids
+
+
+# 番組表の XML で、聴き逃しで配信されない番組を示す要素
+TIMEFREE_NG_TAGS = ("ts_in_ng", "tsplus_in_ng", "ts_out_ng", "tsplus_out_ng")
+
+
+def check_timefree_program(station_id, start_dt, ng_flags=None, area_id=None):
+    """放送済みの番組を聴き逃しで再生・録音できるか確かめる。できなければ premium.TimefreeUnavailable
+
+    配信期間（契約プランで7日または30日）と、番組表の配信しない印（ng_flags）を見る。
+    エリア内かどうかは、配信しない印が付いているときだけ調べる（エリア内の局一覧の取得に通信が要るため）。
+    """
+    in_area = True
+    if ng_flags and premium.session.is_areafree() and any(
+        str(v).strip() == premium.TIMEFREE_NG_VALUE for v in ng_flags.values()
+    ):
+        in_area = is_station_in_area(station_id, area_id)
+    premium.check_timefree_available(start_dt, ng_flags=ng_flags, in_area=in_area)
 
 
 # 放送局ID -> 都道府県コード（全 ProgramManager で共有）
@@ -446,13 +472,23 @@ class ProgramManager:
                 self.root = None
                 return
             
-            url = f"{self.getprogramlist()}/program/station/date/{formatted_date}/{id}.xml"
-            self.log.debug(f"Requesting URL: {url}")
-
-            # XMLデータを取得
-            response = requests.get(url, headers={"User-Agent": constants.BROWSER_USER_AGENT}, timeout=30)
-            response.raise_for_status()
-            xml_data = response.content
+            # 圧縮して返す API を先に使い、使えなければ従来の API で取り直す
+            urls = (
+                f"{RADIKO_PROGRAM_API_BASE}/date/{formatted_date}/station/{id}.xml",
+                f"{self.getprogramlist()}/program/station/date/{formatted_date}/{id}.xml",
+            )
+            for index, url in enumerate(urls):
+                self.log.debug(f"Requesting URL: {url}")
+                try:
+                    response = requests.get(url, headers={"User-Agent": constants.BROWSER_USER_AGENT}, timeout=30)
+                    response.raise_for_status()
+                    xml_data = response.content
+                    ET.fromstring(xml_data)
+                    break
+                except (requests.RequestException, ET.ParseError) as e:
+                    if index == len(urls) - 1:
+                        raise
+                    self.log.warning(f"Failed to retrieve listings from {url}: {e}; retrying with fallback")
             
             # XMLを解析
             self.root = ET.fromstring(xml_data)
@@ -642,6 +678,19 @@ class ProgramManager:
             return prog_ftl
         except Exception as e:
             self.log.error(f"Failed to get start times: {e}")
+            return []
+
+    def get_timefree_ng_flags(self):
+        """番組ごとの、聴き逃しで配信されないことを示す値（{"ts_in_ng": "0", ...}）の一覧"""
+        try:
+            if not hasattr(self, 'root') or self.root is None:
+                return []
+            return [
+                {tag: (prog.findtext(tag) or "").strip() for tag in TIMEFREE_NG_TAGS}
+                for prog in self.root.findall(".//prog")
+            ]
+        except Exception as e:
+            self.log.error(f"Failed to get timefree flags: {e}")
             return []
 
     def get_tol(self):

@@ -18,6 +18,7 @@ from views.programSearchEngine import ProgramSearchEngine
 from views.programDataCollector import ProgramDataCollector
 from views.databaseUpdateProgress import DatabaseUpdateProgress
 from views import programmanager
+from views import premium
 from views import radioManager
 from searchHistoryManager import SearchHistoryManager
 from recorder import (
@@ -611,7 +612,8 @@ class ProgramSearchDialog(BaseDialog):
 
         base = self._get_radio_base_date()
         past_entries = []
-        for days in range(7, 0, -1):
+        # ダブルプラン（タイムフリー30）なら過去30日、それ以外は過去7日
+        for days in range(premium.session.get_timefree_days(), 0, -1):
             d = base - datetime.timedelta(days=days)
             past_entries.append(_format_option(d))
         return past_entries
@@ -786,6 +788,8 @@ class ProgramSearchDialog(BaseDialog):
                 }
                 rm.play(stid, progs, program_info=program_info)
                 return
+            if not self._check_timefree_allowed(stid, start_dt):
+                return
             title = program.get("title", "")
             station_name = program.get("station_name", "")
             announce = f"聴き逃し再生: {station_name} {title}"
@@ -836,6 +840,8 @@ class ProgramSearchDialog(BaseDialog):
             if not stid:
                 simpleDialog.errorDialog(_("放送局情報がありません。"))
                 return
+            if not self._check_timefree_allowed(stid, start_dt):
+                return
             title = program.get("title", "")
             station_name = program.get("station_name", "")
             rh = getattr(globalVars.app.hMainView, "recording_handler", None)
@@ -857,6 +863,16 @@ class ProgramSearchDialog(BaseDialog):
         except Exception as e:
             self.log.error(f"on_record_timefree: {e}")
             simpleDialog.errorDialog(_("聴き逃し録音に失敗しました。") + f"\n{e}")
+
+    def _check_timefree_allowed(self, stid, start_dt):
+        """番組を聴き逃しで再生・録音できるか確かめ、できなければ理由を知らせて False を返す"""
+        try:
+            programmanager.check_timefree_program(stid, start_dt)
+        except premium.TimefreeUnavailable as e:
+            self.log.info(f"timefree not available: station={stid}, start={start_dt}, reason={e.kind}")
+            simpleDialog.errorDialog(e.message)
+            return False
+        return True
 
     def _begin_recording_preparation(self, announce_text):
         """録音の準備（通信）を始めてよいか。準備中なら知らせて False を返す"""
