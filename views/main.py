@@ -847,7 +847,12 @@ class Events(BaseEvents):
 		if not controller:
 			return False
 		try:
-			return controller.on_station_scope_changed()
+			if controller.on_station_scope_changed():
+				# 再収集のあとに、ダブルプランなら過去30日間の番組も取得する
+				return True
+			# 収集範囲は変わらなくても、ダブルプランなら過去30日間の番組の抜けを取得する
+			controller.schedule_timefree30_backfill()
+			return False
 		except Exception as e:
 			self.log.error("Failed to refresh program cache scope: %s", e, exc_info=True)
 			return False

@@ -4,6 +4,7 @@
 import os
 import datetime
 import threading
+import time
 import sqlite3
 from logging import getLogger
 import constants
@@ -50,6 +51,8 @@ class ProgramCacheController:
         # バックグラウンド収集の自動再試行（何回目か・待機中のタイマー）
         self._retry_count = 0
         self._retry_timer = None
+        # タイムフリー30の補完の開始を通知したか（完了の通知を出すかどうかに使う）
+        self._backfill_notified = False
         
         # 初期化を実行
         self._initialize_cache_system()
@@ -85,6 +88,8 @@ class ProgramCacheController:
             else:
                 self.log.info("Weekly cache is complete, using existing database")
                 self._initialize_services()
+                # 週間分はそろっていても、ダブルプランなら8〜30日前の抜けを補う（抜けが無ければ通信しない）
+                self.schedule_timefree30_backfill()
             
         except Exception as e:
             self.log.error(f"Failed to check database: {e}")
@@ -222,7 +227,7 @@ class ProgramCacheController:
             if success:
                 self.log.info("Forced weekly database update completed successfully")
                 if self.cache_manager:
-                    self.cache_manager.cleanup_old_data(days=21)
+                    self.cache_manager.cleanup_old_data()
                 return True
             else:
                 self.log.warning("Forced weekly database update failed")
@@ -257,10 +262,69 @@ class ProgramCacheController:
                         self.cache_manager.set_metadata(STATION_SCOPE_KEY, scope)
                 if notify:
                     self._handle_collection_outcome()
+                if success:
+                    self._run_timefree30_backfill(notify)
                 return success
             finally:
                 if self.data_collector:
                     self.data_collector.set_progress_callback(None)
+
+    def _run_timefree30_backfill(self, notify):
+        """（_weekly_collect_lock を持って呼ぶ）ダブルプランなら8〜30日前の番組の抜けを取得する"""
+        if not self.data_collector or not premium.session.has_timefree30():
+            return False
+        self._backfill_notified = False
+        try:
+            collected = self.data_collector.collect_timefree30_backfill(
+                on_start=self._notify_backfill_started if notify else None,
+            )
+        except Exception as e:
+            self.log.error(f"Timefree30 backfill failed: {e}")
+            return False
+        outcome = self.data_collector.last_outcome
+        if collected and self.search_engine is None:
+            self._initialize_services()
+        if notify and self._backfill_notified:
+            if outcome == programDataCollector.OUTCOME_COMPLETED:
+                self._notify(_("過去30日間の番組情報の取得が完了しました。番組検索で過去30日間の番組を検索できます。"))
+            elif outcome in (programDataCollector.OUTCOME_ABORTED, programDataCollector.OUTCOME_PARTIAL):
+                self._notify(_("過去30日間の番組情報の一部を取得できませんでした。次回起動時に続きを取得します。"))
+        self._backfill_notified = False
+        return collected
+
+    def _notify_backfill_started(self, pending_count):
+        self._backfill_notified = True
+        self._notify(
+            _("ダブルプランのため、過去30日間の番組情報を取得しています（%(count)d件）。完了までしばらく時間がかかります。")
+            % {"count": pending_count}
+        )
+
+    def schedule_timefree30_backfill(self):
+        """ダブルプランなら、8〜30日前の番組の抜けをバックグラウンドで取得する。始めたら True"""
+        if self._cleanup_done or not premium.session.has_timefree30():
+            return False
+        if not self.data_collector:
+            self._initialize_services()
+        if not self.data_collector:
+            return False
+
+        def run():
+            try:
+                # 起動直後は放送局一覧ができるまで待つ
+                for _i in range(60):
+                    if getattr(self.radio_manager, 'stid', None) or self._cleanup_done:
+                        break
+                    time.sleep(1)
+                if self._cleanup_done:
+                    return
+                with self._weekly_collect_lock:
+                    if self.cache_manager and self._run_timefree30_backfill(notify=True):
+                        self.cache_manager.cleanup_old_data()
+            except Exception as e:
+                self.log.error(f"Background timefree30 backfill failed: {e}")
+
+        threading.Thread(target=run, name="Timefree30Backfill", daemon=True).start()
+        return True
 
     def _notify(self, message):
         try:
@@ -330,7 +394,7 @@ class ProgramCacheController:
         try:
             self.log.info(f"Retrying program collection ({self._retry_count}/{MAX_AUTO_RETRIES})")
             if self._collect_weekly_data() and self.cache_manager:
-                self.cache_manager.cleanup_old_data(days=21)
+                self.cache_manager.cleanup_old_data()
         except Exception as e:
             self.log.error(f"Program collection retry failed: {e}")
 
@@ -345,7 +409,7 @@ class ProgramCacheController:
                     if success:
                         self.log.info("Background weekly database update completed successfully")
                         if self.cache_manager:
-                            self.cache_manager.cleanup_old_data(days=21)
+                            self.cache_manager.cleanup_old_data()
                     else:
                         self.log.warning("Background weekly database update failed")
                 except Exception as e:

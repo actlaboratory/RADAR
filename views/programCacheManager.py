@@ -10,6 +10,10 @@ import constants
 import globalVars
 from tcutil import CalendarUtil
 from views import programmanager
+from views import premium
+
+# 番組が無かった（放送休止など）ことを記録するメタデータのキー。タイムフリー30の補完で取り直さないため
+EMPTY_STATION_DATE_PREFIX = "empty:"
 
 class ProgramCacheManager:
     """番組表データのSQLite3キャッシュ管理クラス"""
@@ -125,6 +129,33 @@ class ProgramCacheManager:
                 self.conn.rollback()
                 raise
 
+    def get_cached_station_dates(self, first_date, last_date):
+        """first_date〜last_date（YYYYMMDD）で、取得済みの (放送局ID, 日付) の集合を返す（番組が無かった日も含む）"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    "SELECT DISTINCT station_id, date FROM programs WHERE date BETWEEN ? AND ?",
+                    (first_date, last_date),
+                )
+                cached = {(row[0], row[1]) for row in cursor.fetchall()}
+                cursor.execute(
+                    "SELECT key FROM cache_metadata WHERE key LIKE ?",
+                    (EMPTY_STATION_DATE_PREFIX + "%",),
+                )
+                for (key,) in cursor.fetchall():
+                    station_id, _sep, date_str = key[len(EMPTY_STATION_DATE_PREFIX):].rpartition(":")
+                    if station_id and first_date <= date_str <= last_date:
+                        cached.add((station_id, date_str))
+                return cached
+            except sqlite3.Error as e:
+                self.log.error(f"Failed to get cached station dates: {e}")
+                return set()
+
+    def mark_station_date_empty(self, station_id, date_str):
+        """番組が無かった日を記録する（取り直さないため）"""
+        self.set_metadata(f"{EMPTY_STATION_DATE_PREFIX}{station_id}:{date_str}", date_str)
+
     def delete_programs_except_stations(self, station_ids):
         """指定した放送局以外の番組を削除（ログアウト等で対象外になった局のデータを消す）"""
         with self.lock:
@@ -230,7 +261,8 @@ class ProgramCacheManager:
     def _filter_search_time_window(self, programs):
         """
         番組表の表記日(date=YYYYMMDD)が古すぎる行を除く。
-        ラジオ日付(5時切替)の「今日」から見て7日前の日付より前は除外する。
+        ラジオ日付(5時切替)の「今日」から見て、聴き逃しで聴ける日数（ダブルプランは30日、
+        それ以外は7日）より前の日付は除外する。
         ※ 開始時刻と「現在-7日時刻」を比較すると、同一日の午前番組まで落ちるため日付のみで比較する。
         """
         import datetime as dt
@@ -242,7 +274,7 @@ class ProgramCacheManager:
         if now.hour < 5:
             now -= dt.timedelta(days=1)
         reference_date = now.date()
-        oldest_allowed_date = reference_date - dt.timedelta(days=7)
+        oldest_allowed_date = reference_date - dt.timedelta(days=premium.session.get_timefree_days())
 
         out = []
         for program in programs:
@@ -312,8 +344,12 @@ class ProgramCacheManager:
                 self.log.error(f"Failed to set metadata {key}: {e}")
                 self.conn.rollback()
 
-    def cleanup_old_data(self, days=7):
-        """古いデータの削除"""
+    def cleanup_old_data(self, days=premium.TIMEFREE30_DAYS):
+        """古いデータの削除
+
+        過去の番組表は変わらないため、タイムフリー30で聴ける30日前までは、プランにかかわらず残す
+        （ダブルプランになったとき、取り直さずに検索できるようにするため）。
+        """
         with self.lock:
             try:
                 cursor = self.conn.cursor()
@@ -321,6 +357,10 @@ class ProgramCacheManager:
                 cutoff_date = (base_date - datetime.timedelta(days=days)).strftime('%Y%m%d')
                 cursor.execute("DELETE FROM programs WHERE date < ?", (cutoff_date,))
                 deleted_count = cursor.rowcount
+                cursor.execute(
+                    "DELETE FROM cache_metadata WHERE key LIKE ? AND value < ?",
+                    (EMPTY_STATION_DATE_PREFIX + "%", cutoff_date),
+                )
                 self.conn.commit()
                 self.log.info(f"Cleaned up {deleted_count} old program records")
                 return deleted_count

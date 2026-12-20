@@ -144,6 +144,11 @@ class Dialog(BaseDialog):
 			message = _("最新の情報に更新しました。契約プラン: %(plan)s") % {"plan": premium.describe_plan(plan)}
 			if before != plan:
 				message += "\n" + describe_plan_change(plan)
+				if plan == premium.PLAN_DOUBLE:
+					# 番組検索でも過去30日間の番組を探せるよう、番組情報を取得する
+					controller = getattr(globalVars.app.hMainView, "program_cache_controller", None)
+					if controller:
+						controller.schedule_timefree30_backfill()
 				simpleDialog.dialog(_("契約状況"), message, self.wnd)
 			else:
 				self.app.say(message, interrupt=True)
@@ -171,5 +176,5 @@ class Dialog(BaseDialog):
 def describe_plan_change(plan):
 	"""契約プランが変わったときの説明"""
 	if plan == premium.PLAN_DOUBLE:
-		return _("タイムフリー30が有効になりました。過去30日間の番組を聴き逃しで再生・録音できます。\n番組表で過去30日間の日付を選ぶには、番組表を開き直してください。")
+		return _("タイムフリー30が有効になりました。過去30日間の番組を聴き逃しで再生・録音できます。\n番組表で過去30日間の日付を選ぶには、番組表を開き直してください。番組検索用の過去30日間の番組情報は、バックグラウンドで取得します。")
 	return _("タイムフリー30が使えなくなりました。聴き逃しで再生・録音できるのは過去7日間の番組です。")

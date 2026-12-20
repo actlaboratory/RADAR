@@ -612,7 +612,8 @@ class ProgramSearchDialog(BaseDialog):
 
         base = self._get_radio_base_date()
         past_entries = []
-        for days in range(7, 0, -1):
+        # ダブルプラン（タイムフリー30）なら過去30日、それ以外は過去7日
+        for days in range(premium.session.get_timefree_days(), 0, -1):
             d = base - datetime.timedelta(days=days)
             past_entries.append(_format_option(d))
         return past_entries
