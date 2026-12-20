@@ -246,7 +246,12 @@ class ProgramCacheController:
         success = False
         # 手動更新は進捗ダイアログに結果が出るので通知しない
         notify = progress is None
+        if self.data_collector:
+            # バックグラウンドでタイムフリー30の補完をしていたら止めて、先に週間の収集を行う
+            self.data_collector.pause_backfill()
         with self._weekly_collect_lock:
+            if self.data_collector:
+                self.data_collector.resume_backfill()
             # 収集中にログイン状態が変わった場合は、次回のチェックで再収集されるよう開始時点の範囲を記録する
             scope = self._current_station_scope()
             try:
@@ -262,12 +267,16 @@ class ProgramCacheController:
                         self.cache_manager.set_metadata(STATION_SCOPE_KEY, scope)
                 if notify:
                     self._handle_collection_outcome()
-                if success:
-                    self._run_timefree30_backfill(notify)
-                return success
+                    if success:
+                        # バックグラウンドの収集では、続けてタイムフリー30の補完を行う
+                        self._run_timefree30_backfill(notify)
             finally:
                 if self.data_collector:
                     self.data_collector.set_progress_callback(None)
+        if success and not notify:
+            # 手動更新（進捗ダイアログ）では補完を待たせず、バックグラウンドで行う
+            self.schedule_timefree30_backfill()
+        return success
 
     def _run_timefree30_backfill(self, notify):
         """（_weekly_collect_lock を持って呼ぶ）ダブルプランなら8〜30日前の番組の抜けを取得する"""

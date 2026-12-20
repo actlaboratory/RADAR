@@ -9,6 +9,7 @@ import zlib
 from logging import getLogger
 import lxml.etree as ET
 import requests
+import urllib3
 import constants
 from views import premium
 from views import programmanager
@@ -50,6 +51,9 @@ COLLECTED_KEY_PREFIX = "collected:"
 # 毎日起動していれば補う日付はほとんど無い（7日前だった日付は前日までに週間APIで取得済み）ため、
 # 少ないときは通知しない
 BACKFILL_NOTIFY_THRESHOLD = 30
+# 圧縮 API で取れず、従来の API では取れたことがこの回数続いたら、その収集の間は圧縮 API を使わない
+# （1回の 404 などで切り替えると、残りすべてが圧縮なしになって通信量が増えるため）
+COMPRESSED_API_MAX_MISSES = 3
 
 # 収集を打ち切った後の待機期限（time.monotonic 基準）。収集器のインスタンスをまたいで共有する
 _cooldown_lock = threading.Lock()
@@ -84,6 +88,9 @@ class ProgramDataCollector:
         self._collection_started_at = 0.0
         # 圧縮 API が使えなかったら、その収集の間は従来の API だけを使う
         self._compressed_api_unavailable = False
+        self._compressed_api_misses = 0
+        # 週間の収集が始まるまで、タイムフリー30の補完を止めておく（長い補完が週間の収集を待たせないため）
+        self._backfill_paused = threading.Event()
         # 直近の collect_weekly_data の結果と、取得に失敗した局数
         self.last_outcome = None
         self.last_failed_count = 0
@@ -125,7 +132,11 @@ class ProgramDataCollector:
         """
         headers = {"User-Agent": constants.BROWSER_USER_AGENT, "Accept-Encoding": "gzip, deflate"}
         with requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT_SEC, stream=True) as response:
-            body = response.raw.read(decode_content=False)
+            try:
+                body = response.raw.read(decode_content=False)
+            except (urllib3.exceptions.HTTPError, OSError) as e:
+                # 本文の読み込み中の切断・タイムアウトは requests の例外にそろえ、再試行の対象にする
+                raise requests.RequestException(f"failed to read response: {e!r}")
         self._received_bytes += len(body)
         encoding = response.headers.get("Content-Encoding", "").strip().lower()
         try:
@@ -142,16 +153,40 @@ class ProgramDataCollector:
 
     def _fetch_program_xml(self, compressed_url, fallback_url):
         """番組表 XML を圧縮 API から取得し、使えなければ従来の API で取り直す"""
-        if not self._compressed_api_unavailable:
-            try:
-                root = self._fetch_xml(compressed_url)
-            except RequestFailed as e:
-                self.log.warning(f"Compressed program API failed ({e}); using {programmanager.RADIKO_API_BASE}")
-                root = None
-            if root is not None:
-                return root
+        if self._compressed_api_unavailable:
+            return self._fetch_xml(fallback_url)
+        try:
+            root = self._fetch_xml(compressed_url)
+        except RequestFailed as e:
+            # 再試行しても応答が無い。圧縮 API のサーバーの不調とみなし、この収集の間は使わない
+            self.log.warning(f"Compressed program API failed ({e}); using {programmanager.RADIKO_API_BASE}")
             self._compressed_api_unavailable = True
-        return self._fetch_xml(fallback_url)
+            return self._fetch_xml(fallback_url)
+        if root is not None:
+            self._compressed_api_misses = 0
+            return root
+        root = self._fetch_xml(fallback_url)
+        if root is not None:
+            # 従来の API では取れた。続くようなら圧縮 API の仕様変更とみなす
+            self._compressed_api_misses += 1
+            if self._compressed_api_misses >= COMPRESSED_API_MAX_MISSES:
+                self.log.warning(
+                    f"Compressed program API missed {self._compressed_api_misses} times in a row; "
+                    f"using {programmanager.RADIKO_API_BASE} for the rest of this collection"
+                )
+                self._compressed_api_unavailable = True
+        return root
+
+    def _reset_compressed_api_state(self):
+        self._compressed_api_unavailable = False
+        self._compressed_api_misses = 0
+
+    def pause_backfill(self):
+        """タイムフリー30の補完を止める（週間の収集を始める前に呼ぶ）"""
+        self._backfill_paused.set()
+
+    def resume_backfill(self):
+        self._backfill_paused.clear()
 
     def _in_cooldown(self):
         with _cooldown_lock:
@@ -303,7 +338,7 @@ class ProgramDataCollector:
 
         self.log.info(f"Starting data collection for date {date}")
         self._reset_request_stats()
-        self._compressed_api_unavailable = False
+        self._reset_compressed_api_state()
 
         try:
             # 全放送局のIDを取得
@@ -401,7 +436,7 @@ class ProgramDataCollector:
             f"for {len(pending_ids)}/{len(station_ids)} stations (force_refresh={force_refresh})"
         )
         self._reset_request_stats()
-        self._compressed_api_unavailable = False
+        self._reset_compressed_api_state()
         if pending_ids and on_start:
             try:
                 on_start(len(pending_ids), len(station_ids))
@@ -493,6 +528,9 @@ class ProgramDataCollector:
             return False
         if self._in_cooldown():
             return False
+        if self._backfill_paused.is_set():
+            self.last_outcome = OUTCOME_STOPPED
+            return False
 
         from tcutil import CalendarUtil
         base_date = CalendarUtil().get_radio_base_datetime()
@@ -515,7 +553,7 @@ class ProgramDataCollector:
             f"({len(station_ids)} stations, {dates[-1]}-{dates[0]})"
         )
         self._reset_request_stats()
-        self._compressed_api_unavailable = False
+        self._reset_compressed_api_state()
         if on_start and len(pending) >= BACKFILL_NOTIFY_THRESHOLD:
             try:
                 on_start(len(pending))
@@ -531,6 +569,11 @@ class ProgramDataCollector:
                     # 収集中にログアウト・プラン変更があった
                     self.log.info("timefree30 is no longer available; stopping backfill")
                     break
+                if self._backfill_paused.is_set():
+                    # 週間の収集を先に行う。残りは週間の収集のあとに続きから取得する
+                    self.log.info(f"Timefree30 backfill paused for weekly collection ({self._request_stats()})")
+                    self.last_outcome = OUTCOME_STOPPED
+                    return collected > 0
                 station_name = self._get_station_name(station_id)
                 self._report_progress(
                     index,
