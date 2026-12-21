@@ -23,6 +23,7 @@ dic={
 	"HIDE_PROGRAMINFO":_("番組情報を非表示(&H)"),
 	"UPDATE_PROGRAMLIST":_("放送局の一覧を再描画"),
 	"PROGRAM_SEARCH":_("番組検索(&F)")+"...",
+	"PROGRAM_DATA_STATUS":_("番組データの取得状況(&S)")+"...",
 
 	"RECORDING_IMMEDIATELY":_("今すぐ録音(&r)"),
 	"RECORDING_SCHEDULE_MANAGE":_("スケジュール管理(&M)")+"...",

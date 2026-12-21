@@ -25,6 +25,7 @@ from views import premium
 from views import premiumLoginDialog
 from views import premiumBrowserLoginDialog
 from views import premiumAccountDialog
+from views import programDataStatusDialog
 from views import programmanager
 from views import radioManager
 from views import recordingHandler
@@ -152,6 +153,7 @@ class Menu(BaseMenu):
 			"HIDE_PROGRAMINFO": self.parent.events.switching_programInfo,
 			"UPDATE_PROGRAMLIST": self.parent.events.onUpdateProgram,
 			"PROGRAM_SEARCH": self.parent.events.onProgramSearch,
+			"PROGRAM_DATA_STATUS": self.parent.events.programDataStatus,
 		})
 
 		self.RegisterMenuCommand(self.hRecordingMenu, {
@@ -863,6 +865,12 @@ class Events(BaseEvents):
 		search_dialog = programSearchDialog.ProgramSearchDialog()
 		search_dialog.Initialize()
 		search_dialog.Show()
+
+	def programDataStatus(self, event):
+		"""番組データ（番組検索に使う番組情報）の取得状況を表示する"""
+		d = programDataStatusDialog.Dialog()
+		d.Initialize()
+		d.Show()
 
 	def _startup_shortcut_path(self):
 		"""Windows起動時の自動起動に使うショートカットのパス"""
