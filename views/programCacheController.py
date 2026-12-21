@@ -27,10 +27,6 @@ STATION_SCOPE_AREAFREE = "areafree"
 MAX_AUTO_RETRIES = 3
 AUTO_RETRY_DELAY_SEC = programDataCollector.ABORT_COOLDOWN_SEC + 5
 
-# いま行っている収集（get_collection_status の activity）
-ACTIVITY_WEEKLY = "weekly"  # 前後1週間分の収集
-ACTIVITY_BACKFILL = "backfill"  # タイムフリー30の補完（8〜30日前）
-
 class ProgramCacheController:
     """番組キャッシュの制御クラス（起動時チェック・例外処理）"""
 
@@ -52,13 +48,18 @@ class ProgramCacheController:
         self._cleanup_done = False
         # 週間収集の同時実行を防ぐ（ログイン直後の再収集と起動時収集が重ならないように）
         self._weekly_collect_lock = threading.Lock()
+        # タイムフリー30の補完の同時実行を防ぐ。補完は週間収集と並行して動き、結果や通信量の記録が
+        # 混ざらないよう専用の収集器を使う（リクエストの間隔は収集器の間で共有される）
+        self._backfill_lock = threading.Lock()
+        self._backfill_collector = None
         # バックグラウンド収集の自動再試行（何回目か・待機中のタイマー）
         self._retry_count = 0
         self._retry_timer = None
         # タイムフリー30の補完の開始を通知したか（完了の通知を出すかどうかに使う）
         self._backfill_notified = False
-        # 取得状況の表示用。いま行っている収集（ACTIVITY_*）・自動再試行の予定時刻・直近の結果（OUTCOME_*）
-        self._activity = None
+        # 取得状況の表示用。いま行っている収集・自動再試行の予定時刻・直近の結果（OUTCOME_*）
+        self._weekly_active = False
+        self._backfill_active = False
         self._retry_at = None
         self._weekly_outcome = None
         self._backfill_outcome = None
@@ -251,19 +252,16 @@ class ProgramCacheController:
 
         progress が無いバックグラウンド収集では、開始・完了・失敗をアクションセンターに通知し、
         打ち切りや一部失敗で終わったら時間をおいて自動で再試行する。
+        ダブルプランなら、8〜30日前の番組の抜けの取得も並行して始める（完了は待たない）。
         """
         success = False
         # 手動更新は進捗ダイアログに結果が出るので通知しない
         notify = progress is None
-        if self.data_collector:
-            # バックグラウンドでタイムフリー30の補完をしていたら止めて、先に週間の収集を行う
-            self.data_collector.pause_backfill()
+        self.schedule_timefree30_backfill()
         with self._weekly_collect_lock:
-            if self.data_collector:
-                self.data_collector.resume_backfill()
             # 収集中にログイン状態が変わった場合は、次回のチェックで再収集されるよう開始時点の範囲を記録する
             scope = self._current_station_scope()
-            self._activity = ACTIVITY_WEEKLY
+            self._weekly_active = True
             try:
                 if progress and self.data_collector:
                     self.data_collector.set_progress_callback(progress.report)
@@ -278,38 +276,39 @@ class ProgramCacheController:
                         self.cache_manager.set_metadata(STATION_SCOPE_KEY, scope)
                 if notify:
                     self._handle_collection_outcome()
-                    if success:
-                        # バックグラウンドの収集では、続けてタイムフリー30の補完を行う
-                        self._run_timefree30_backfill(notify)
             finally:
-                self._activity = None
+                self._weekly_active = False
                 if self.data_collector:
                     self.data_collector.set_progress_callback(None)
-        if success and not notify:
-            # 手動更新（進捗ダイアログ）では補完を待たせず、バックグラウンドで行う
-            self.schedule_timefree30_backfill()
         return success
 
-    def _run_timefree30_backfill(self, notify):
-        """（_weekly_collect_lock を持って呼ぶ）ダブルプランなら8〜30日前の番組の抜けを取得する"""
-        if not self.data_collector or not premium.session.has_timefree30():
+    def _run_timefree30_backfill(self):
+        """（_backfill_lock を持って呼ぶ）ダブルプランなら8〜30日前の番組の抜けを取得する"""
+        if not self.cache_manager or not premium.session.has_timefree30():
             return False
         self._backfill_notified = False
-        self._activity = ACTIVITY_BACKFILL
+        collector = ProgramDataCollector(self.cache_manager)
+        collector.set_radio_manager(self.radio_manager)
+        self._backfill_collector = collector
+        if self._cleanup_done:
+            # 終了処理が、いま作った収集器を止めずに終わっている
+            return False
+        self._backfill_active = True
         try:
-            collected = self.data_collector.collect_timefree30_backfill(
-                on_start=self._notify_backfill_started if notify else None,
-            )
+            collected = collector.collect_timefree30_backfill(on_start=self._notify_backfill_started)
         except Exception as e:
-            self.log.error(f"Timefree30 backfill failed: {e}")
+            self._log_background_error("Timefree30 backfill", e)
             return False
         finally:
-            self._activity = None
-        outcome = self.data_collector.last_outcome
-        self._backfill_outcome = outcome
+            self._backfill_active = False
+            self._backfill_collector = None
+            collector.cleanup()
+        outcome = collector.last_outcome
+        if outcome != programDataCollector.OUTCOME_NOT_STARTED:
+            self._backfill_outcome = outcome
         if collected and self.search_engine is None:
             self._initialize_services()
-        if notify and self._backfill_notified:
+        if self._backfill_notified:
             if outcome == programDataCollector.OUTCOME_COMPLETED:
                 self._notify(_("過去30日間の番組情報の取得が完了しました。番組検索で過去30日間の番組を検索できます。"))
             elif outcome in (programDataCollector.OUTCOME_ABORTED, programDataCollector.OUTCOME_PARTIAL):
@@ -325,12 +324,11 @@ class ProgramCacheController:
         )
 
     def schedule_timefree30_backfill(self):
-        """ダブルプランなら、8〜30日前の番組の抜けをバックグラウンドで取得する。始めたら True"""
+        """ダブルプランなら、8〜30日前の番組の抜けをバックグラウンドで取得する。始めたら True
+
+        週間の収集とは並行して動く。すでに補完中なら、終わってから抜けが残っていないか確かめる。
+        """
         if self._cleanup_done or not premium.session.has_timefree30():
-            return False
-        if not self.data_collector:
-            self._initialize_services()
-        if not self.data_collector:
             return False
 
         def run():
@@ -342,16 +340,23 @@ class ProgramCacheController:
                     time.sleep(1)
                 if self._cleanup_done:
                     return
-                with self._weekly_collect_lock:
-                    collected = self.cache_manager and self._run_timefree30_backfill(notify=True)
+                with self._backfill_lock:
+                    collected = self._run_timefree30_backfill()
                     # 終了処理で止まったときは、DB がもう閉じられている
                     if collected and not self._cleanup_done:
                         self.cache_manager.cleanup_old_data()
             except Exception as e:
-                self.log.error(f"Background timefree30 backfill failed: {e}")
+                self._log_background_error("Background timefree30 backfill", e)
 
         threading.Thread(target=run, name="Timefree30Backfill", daemon=True).start()
         return True
+
+    def _log_background_error(self, name, error):
+        if self._cleanup_done:
+            # 終了処理が DB を閉じた直後に、保存しようとしただけ。残りは次回起動時に取得する
+            self.log.info(f"{name} stopped by shutdown: {error}")
+        else:
+            self.log.error(f"{name} failed: {error}")
 
     def _notify(self, message):
         try:
@@ -402,10 +407,13 @@ class ProgramCacheController:
     def _schedule_auto_retry(self):
         self._cancel_auto_retry()
         self._retry_count += 1
-        self.log.info(f"Scheduling program collection retry {self._retry_count}/{MAX_AUTO_RETRIES} in {AUTO_RETRY_DELAY_SEC}s")
-        timer = threading.Timer(AUTO_RETRY_DELAY_SEC, self._run_auto_retry)
+        self._start_retry_timer(AUTO_RETRY_DELAY_SEC)
+
+    def _start_retry_timer(self, delay):
+        self.log.info(f"Scheduling program collection retry {self._retry_count}/{MAX_AUTO_RETRIES} in {delay:.0f}s")
+        timer = threading.Timer(delay, self._run_auto_retry)
         timer.daemon = True
-        self._retry_at = datetime.datetime.now() + datetime.timedelta(seconds=AUTO_RETRY_DELAY_SEC)
+        self._retry_at = datetime.datetime.now() + datetime.timedelta(seconds=delay)
         self._retry_timer = timer
         timer.start()
 
@@ -421,12 +429,17 @@ class ProgramCacheController:
         self._retry_at = None
         if self._cleanup_done:
             return
+        remaining = programDataCollector.cooldown_remaining()
+        if remaining > 0:
+            # 並行している8〜30日前の取得が、あとから打ち切られて待機中になった。明けてから再試行する
+            self._start_retry_timer(remaining + 5)
+            return
         try:
             self.log.info(f"Retrying program collection ({self._retry_count}/{MAX_AUTO_RETRIES})")
             if self._collect_weekly_data() and self.cache_manager:
                 self.cache_manager.cleanup_old_data()
         except Exception as e:
-            self.log.error(f"Program collection retry failed: {e}")
+            self._log_background_error("Program collection retry", e)
 
     def _schedule_weekly_update_background(self):
         """週間データ更新をバックグラウンドで実行"""
@@ -443,7 +456,7 @@ class ProgramCacheController:
                     else:
                         self.log.warning("Background weekly database update failed")
                 except Exception as e:
-                    self.log.error(f"Background weekly update failed: {e}")
+                    self._log_background_error("Background weekly update", e)
 
             threading.Thread(target=background_weekly_update, daemon=True).start()
         except Exception as e:
@@ -680,7 +693,7 @@ class ProgramCacheController:
                     else:
                         self.log.warning("Deferred weekly database update failed")
                 except Exception as e:
-                    self.log.error(f"Deferred update failed: {e}")
+                    self._log_background_error("Deferred update", e)
             t = threading.Thread(target=wait_and_update, daemon=True)
             t.start()
         except Exception as e:
@@ -718,7 +731,8 @@ class ProgramCacheController:
             base_date = CalendarUtil().get_radio_base_datetime()
             timefree30 = premium.session.has_timefree30()
             status = {
-                'activity': self._activity,
+                'weekly_active': self._weekly_active,
+                'backfill_active': self._backfill_active,
                 'weekly_done': len(station_ids & cache_manager.get_collected_station_ids(base_date.strftime('%Y%m%d'))),
                 'weekly_total': len(station_ids),
                 'weekly_outcome': self._weekly_outcome,
@@ -780,6 +794,9 @@ class ProgramCacheController:
             self._cancel_auto_retry()
             if self.data_collector:
                 self.data_collector.cleanup()
+            backfill_collector = self._backfill_collector
+            if backfill_collector:
+                backfill_collector.cleanup()
 
             if self.cache_manager:
                 self.log.info("ProgramCacheController: closing sqlite connection db=%s", self.db_path)

@@ -354,6 +354,9 @@ class Events(BaseEvents):
 				event.Skip()
 		else:
 			self.parent.hFrame.Destroy()
+		# Windowsの通知を出すと、見えないウィンドウが残ることがある。ウィンドウがすべて閉じるのを待つと
+		# プロセスが終わらないため、メインウィンドウを閉じたあとにループを明示的に終える
+		wx.CallAfter(globalVars.app.ExitMainLoop)
 		shutdown_log.flush_app_log_handlers()
 
 	def _cleanup_recording_handler(self):
@@ -850,7 +853,7 @@ class Events(BaseEvents):
 			return False
 		try:
 			if controller.on_station_scope_changed():
-				# 再収集のあとに、ダブルプランなら過去30日間の番組も取得する
+				# ダブルプランなら、再収集と並行して過去30日間の番組も取得する
 				return True
 			# 収集範囲は変わらなくても、ダブルプランなら過去30日間の番組の抜けを取得する
 			controller.schedule_timefree30_backfill()

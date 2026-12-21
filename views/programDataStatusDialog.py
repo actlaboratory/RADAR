@@ -8,7 +8,6 @@ import wx
 
 import globalVars
 import views.ViewCreator
-from views import programCacheController
 from views import programDataCollector
 from views.baseDialog import *
 
@@ -19,9 +18,11 @@ def describe_state(status):
 	"""現在の状態の説明"""
 	if status is None:
 		return _("番組検索用のデータを読み込めないため、取得状況を表示できません。RADARを再起動してください")
-	if status["activity"] == programCacheController.ACTIVITY_WEEKLY:
+	if status["weekly_active"] and status["backfill_active"]:
+		return _("前後1週間と、8〜30日前の番組情報を取得しています")
+	if status["weekly_active"]:
 		return _("前後1週間の番組情報を取得しています")
-	if status["activity"] == programCacheController.ACTIVITY_BACKFILL:
+	if status["backfill_active"]:
 		return _("8〜30日前の番組情報を取得しています")
 	if not status["weekly_total"]:
 		return _("放送局の一覧がまだ取得できていないため、番組情報を取得できません")
