@@ -131,6 +131,41 @@ class ProgramCacheManager:
                 self.conn.rollback()
                 raise
 
+    def save_date_programs(self, date, stations):
+        """1日分の番組を複数の放送局についてまとめて置き換える（stations: [(放送局ID, 局名, [番組])]）。
+
+        局ごとに確定すると書き込みに時間がかかるため、1つのトランザクションで保存する。
+        番組の無い局（放送休止・404 など）は、取り直さないよう記録する。
+        """
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                for station_id, station_name, programs in stations:
+                    if not programs:
+                        cursor.execute(
+                            "INSERT OR REPLACE INTO cache_metadata (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+                            (f"{EMPTY_STATION_DATE_PREFIX}{station_id}:{date}", date),
+                        )
+                        continue
+                    cursor.execute("DELETE FROM programs WHERE station_id = ? AND date = ?", (station_id, date))
+                    cursor.executemany('''
+                        INSERT INTO programs
+                        (station_id, station_name, title, performer, start_time, end_time, description, date)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ''', [
+                        (
+                            station_id, station_name, program['title'], program['performer'],
+                            program['start_time'], program['end_time'], program['description'], date,
+                        )
+                        for program in programs
+                    ])
+                self.conn.commit()
+                self.log.debug(f"Saved programs of {len(stations)} stations on {date}")
+            except sqlite3.Error as e:
+                self.log.error(f"Failed to save programs on {date}: {e}")
+                self.conn.rollback()
+                raise
+
     def get_cached_station_dates(self, first_date, last_date):
         """first_date〜last_date（YYYYMMDD）で、取得済みの (放送局ID, 日付) の集合を返す（番組が無かった日も含む）"""
         with self.lock:
@@ -153,10 +188,6 @@ class ProgramCacheManager:
             except sqlite3.Error as e:
                 self.log.error(f"Failed to get cached station dates: {e}")
                 return set()
-
-    def mark_station_date_empty(self, station_id, date_str):
-        """番組が無かった日を記録する（取り直さないため）"""
-        self.set_metadata(f"{EMPTY_STATION_DATE_PREFIX}{station_id}:{date_str}", date_str)
 
     def delete_programs_except_stations(self, station_ids):
         """指定した放送局以外の番組を削除（ログアウト等で対象外になった局のデータを消す）"""
