@@ -715,16 +715,19 @@ class ProgramManager:
         items = root.xpath(".//item")
         return self._select_onair_music_from_items(items)
 
-    def get_onair_music_at(self, station_id, target_dt=None):
-        """オンエア曲を取得。target_dt が与えられた場合は最も近い過去の曲を返す（無ければ ""）。"""
+    def get_onair_music_at(self, station_id, target_dt=None, since_dt=None):
+        """オンエア曲を取得。target_dt が与えられた場合は最も近い過去の曲を返す（無ければ ""）。
+
+        since_dt（番組の開始日時）が与えられた場合、それより前に流れた別の番組の曲は対象にしない。
+        """
         url = f'{self.getprogramlist()}/feed/pc/noa/{station_id}.xml'
         response = requests.get(url, headers={"User-Agent": constants.BROWSER_USER_AGENT}, timeout=10)
         response.raise_for_status()
         root = ET.fromstring(response.content)
         items = root.xpath(".//item")
-        return self._select_onair_music_from_items(items, target_dt=target_dt)
+        return self._select_onair_music_from_items(items, target_dt=target_dt, since_dt=since_dt)
 
-    def _select_onair_music_from_items(self, items, target_dt=None):
+    def _select_onair_music_from_items(self, items, target_dt=None, since_dt=None):
         if not items:
             return ""
         if target_dt is None:
@@ -734,7 +737,7 @@ class ProgramManager:
         best_dt = None
         for item in items:
             item_dt = self._parse_onair_item_datetime(item)
-            if item_dt is None:
+            if item_dt is None or (since_dt is not None and item_dt < since_dt):
                 continue
             if item_dt <= target_dt and (best_dt is None or item_dt > best_dt):
                 best = item
