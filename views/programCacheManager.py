@@ -481,19 +481,24 @@ class ProgramCacheManager:
                 return None
     
     def close(self):
-        """データベース接続を閉じる（複数回呼んでも安全）"""
-        if not self.conn:
-            self.log.info("Program cache DB: connection already closed path=%s", self.db_path)
-            return
-        path = self.db_path
-        try:
-            self.conn.close()
-            self.log.info("Program cache DB: sqlite connection closed path=%s", path)
-        except Exception as e:
-            self.log.error("Program cache DB: failed to close path=%s error=%s", path, e)
-            raise
-        finally:
-            self.conn = None
+        """データベース接続を閉じる（複数回呼んでも安全）
+
+        別スレッドが読み書きしている最中に閉じると、sqlite の中でアクセス違反になりプロセスごと落ちる。
+        ロックを取り、実行中の処理が終わるのを待ってから閉じる。
+        """
+        with self.lock:
+            if not self.conn:
+                self.log.info("Program cache DB: connection already closed path=%s", self.db_path)
+                return
+            path = self.db_path
+            try:
+                self.conn.close()
+                self.log.info("Program cache DB: sqlite connection closed path=%s", path)
+            except Exception as e:
+                self.log.error("Program cache DB: failed to close path=%s error=%s", path, e)
+                raise
+            finally:
+                self.conn = None
     
     def __del__(self):
         """デストラクタ"""

@@ -327,7 +327,9 @@ class ProgramCacheController:
                 if self._cleanup_done:
                     return
                 with self._weekly_collect_lock:
-                    if self.cache_manager and self._run_timefree30_backfill(notify=True):
+                    collected = self.cache_manager and self._run_timefree30_backfill(notify=True)
+                    # 終了処理で止まったときは、DB がもう閉じられている
+                    if collected and not self._cleanup_done:
                         self.cache_manager.cleanup_old_data()
             except Exception as e:
                 self.log.error(f"Background timefree30 backfill failed: {e}")
