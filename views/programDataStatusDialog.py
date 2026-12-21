@@ -18,7 +18,7 @@ _FAILED_OUTCOMES = (programDataCollector.OUTCOME_ABORTED, programDataCollector.O
 def describe_state(status):
 	"""現在の状態の説明"""
 	if status is None:
-		return _("取得状況を確認できませんでした")
+		return _("番組検索用のデータを読み込めないため、取得状況を表示できません。RADARを再起動してください")
 	if status["activity"] == programCacheController.ACTIVITY_WEEKLY:
 		return _("前後1週間の番組情報を取得しています")
 	if status["activity"] == programCacheController.ACTIVITY_BACKFILL:

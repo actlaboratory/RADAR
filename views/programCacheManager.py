@@ -355,8 +355,9 @@ class ProgramCacheManager:
             row = cursor.fetchone()
         if not row or not row[0]:
             return None
-        # CURRENT_TIMESTAMP は UTC で記録される
-        utc = datetime.datetime.strptime(row[0], '%Y-%m-%d %H:%M:%S').replace(tzinfo=datetime.timezone.utc)
+        # CURRENT_TIMESTAMP は UTC で記録される。
+        # strptime は、実行中のロケール（ja-JP）を解釈できず例外になることがあるため使わない
+        utc = datetime.datetime.fromisoformat(row[0]).replace(tzinfo=datetime.timezone.utc)
         return utc.astimezone().replace(tzinfo=None)
 
     def set_metadata(self, key, value):
