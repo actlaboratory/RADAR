@@ -515,6 +515,8 @@ class ProgramDataCollector:
                     continue
                 consecutive_failures = 0
 
+                # 応答を待つ間に停止要求があれば、保存しない（DB はもう閉じられている）
+                self._wait(0)
                 if programs_by_date:
                     self.cache_manager.replace_station_programs(station_id, station_name, programs_by_date)
                 if complete:
@@ -620,6 +622,8 @@ class ProgramDataCollector:
         done = 0
 
         def save(station_id, date_str, programs):
+            # 1回の応答で何十局も続けて保存するので、終了時にすぐ止まれるよう1局ごとに確かめる
+            self._wait(0)
             if programs:
                 self.cache_manager.replace_station_programs(
                     station_id, self._get_station_name(station_id), {date_str: programs}
