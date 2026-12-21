@@ -11,6 +11,7 @@ import constants
 import datetime
 import urllib.error
 import urllib.parse
+from tcutil import parse_datetime
 from views import premium
 from views import token
 
@@ -781,7 +782,7 @@ class ProgramManager:
         )
         for fmt in formats:
             try:
-                dt_obj = datetime.datetime.strptime(text, fmt)
+                dt_obj = parse_datetime(text, fmt)
                 if dt_obj.tzinfo is not None:
                     dt_obj = dt_obj.astimezone().replace(tzinfo=None)
                 return dt_obj

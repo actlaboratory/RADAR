@@ -8,7 +8,7 @@ import threading
 from logging import getLogger
 import constants
 import globalVars
-from tcutil import CalendarUtil
+from tcutil import CalendarUtil, parse_datetime
 from views import programmanager
 from views import premium
 
@@ -355,9 +355,8 @@ class ProgramCacheManager:
             row = cursor.fetchone()
         if not row or not row[0]:
             return None
-        # CURRENT_TIMESTAMP は UTC で記録される。
-        # strptime は、実行中のロケール（ja-JP）を解釈できず例外になることがあるため使わない
-        utc = datetime.datetime.fromisoformat(row[0]).replace(tzinfo=datetime.timezone.utc)
+        # CURRENT_TIMESTAMP は UTC で記録される
+        utc = parse_datetime(row[0], '%Y-%m-%d %H:%M:%S').replace(tzinfo=datetime.timezone.utc)
         return utc.astimezone().replace(tzinfo=None)
 
     def set_metadata(self, key, value):
@@ -417,7 +416,7 @@ class ProgramCacheManager:
                 self.log.debug(f"No programs found for date {date}, cache invalid")
                 return False
             
-            last_update_time = datetime.datetime.strptime(last_update[:8], '%Y%m%d')
+            last_update_time = parse_datetime(last_update[:8], '%Y%m%d')
             age = datetime.datetime.now() - last_update_time
             is_valid = age.total_seconds() < (max_age_hours * 3600)
             
@@ -500,8 +499,8 @@ class ProgramCacheManager:
                     return {
                         'start_date': result[0],
                         'end_date': result[1],
-                        'days_available': (datetime.datetime.strptime(result[1], '%Y%m%d') - 
-                                         datetime.datetime.strptime(result[0], '%Y%m%d')).days + 1
+                        'days_available': (parse_datetime(result[1], '%Y%m%d') - 
+                                         parse_datetime(result[0], '%Y%m%d')).days + 1
                     }
                 else:
                     return None

@@ -11,6 +11,7 @@ import lxml.etree as ET
 import requests
 import urllib3
 import constants
+from tcutil import parse_datetime
 from views import premium
 from views import programmanager
 from views import radioManager
@@ -446,7 +447,7 @@ class ProgramDataCollector:
             from tcutil import CalendarUtil
             base_date = CalendarUtil().get_radio_base_datetime()
         elif isinstance(start_date, str):
-            base_date = datetime.datetime.strptime(start_date, '%Y%m%d')
+            base_date = parse_datetime(start_date, '%Y%m%d')
         else:
             base_date = start_date.replace(hour=0, minute=0, second=0, microsecond=0)
         base_date_str = base_date.strftime('%Y%m%d')
@@ -746,7 +747,7 @@ class ProgramDataCollector:
                 from tcutil import CalendarUtil
                 calendar_util = CalendarUtil()
                 today = calendar_util.get_radio_date()
-                tomorrow = (datetime.datetime.strptime(today, '%Y%m%d') + datetime.timedelta(days=1)).strftime('%Y%m%d')
+                tomorrow = (parse_datetime(today, '%Y%m%d') + datetime.timedelta(days=1)).strftime('%Y%m%d')
 
                 self.log.debug(f"Collecting data for today: {today}, tomorrow: {tomorrow}")
 

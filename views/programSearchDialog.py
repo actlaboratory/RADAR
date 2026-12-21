@@ -30,7 +30,7 @@ from recorder import (
     get_file_type_from_config,
 )
 from notification_util import notify as notification_notify
-from tcutil import CalendarUtil
+from tcutil import CalendarUtil, parse_datetime
 
 class ProgramSearchDialog(BaseDialog):
     """番組検索ダイアログ"""
@@ -221,7 +221,7 @@ class ProgramSearchDialog(BaseDialog):
             for ds in date_strings:
                 ymd = clutl.transform_date(ds)
                 try:
-                    dt = datetime.datetime.strptime(ymd, '%Y%m%d')
+                    dt = parse_datetime(ymd, '%Y%m%d')
                     date_str = dt.strftime('%Y/%m/%d')
                 except ValueError:
                     date_str = f"{ds}"
@@ -245,7 +245,7 @@ class ProgramSearchDialog(BaseDialog):
                 date_options = []
                 for ds in date_strings:
                     ymd = clutl.transform_date(ds)
-                    dt = datetime.datetime.strptime(ymd, '%Y%m%d')
+                    dt = parse_datetime(ymd, '%Y%m%d')
                     date_options.append(f"{dt.strftime('%Y/%m/%d')} ({ymd})")
                 self._base_date_options = list(date_options)
                 self._apply_date_options()

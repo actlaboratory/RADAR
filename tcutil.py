@@ -2,6 +2,43 @@
 import ConfigManager
 import getCalendar
 import datetime
+import re
+
+# parse_datetime で使える書式指定子
+_DATETIME_FIELDS = {
+    "%Y": r"(?P<year>[0-9]{4})",
+    "%m": r"(?P<month>[0-9]{2})",
+    "%d": r"(?P<day>[0-9]{2})",
+    "%H": r"(?P<hour>[0-9]{2})",
+    "%M": r"(?P<minute>[0-9]{2})",
+    "%S": r"(?P<second>[0-9]{2})",
+    "%z": r"(?P<tz>Z|[+-][0-9]{2}:?[0-9]{2})",
+}
+
+
+def parse_datetime(text, fmt):
+    """datetime.datetime.strptime の代わり。使える書式は %Y %m %d %H %M %S %z だけ（桁数は固定）。
+
+    アプリは起動時にロケールを ja-JP に設定するが、strptime はこの名前を解釈できず、
+    正しい日時でも必ず ValueError（unknown locale）になる。そのためロケールを使わずに読み取る。
+    読み取れなければ、strptime と同じく ValueError（文字列でなければ TypeError）を送出する。
+    """
+    pattern = "".join(
+        _DATETIME_FIELDS[part] if part in _DATETIME_FIELDS else re.escape(part)
+        for part in re.split(r"(%[A-Za-z])", fmt)
+    )
+    match = re.fullmatch(pattern, text)
+    if not match:
+        raise ValueError(f"time data {text!r} does not match format {fmt!r}")
+    values = match.groupdict()
+    tz = values.pop("tz", None)
+    tzinfo = None
+    if tz == "Z":
+        tzinfo = datetime.timezone.utc
+    elif tz:
+        offset = datetime.timedelta(hours=int(tz[1:3]), minutes=int(tz[-2:]))
+        tzinfo = datetime.timezone(-offset if tz[0] == "-" else offset)
+    return datetime.datetime(**{name: int(value) for name, value in values.items()}, tzinfo=tzinfo)
 
 
 class TimeManager:

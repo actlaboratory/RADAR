@@ -1067,10 +1067,10 @@ class RadioManager:
         if playing_start is not None and playing_end is not None:
             return start_dt == playing_start and end_dt == playing_end
         try:
-            playing_start = datetime.datetime.strptime(
+            playing_start = tcutil.parse_datetime(
                 info.get("start_time", ""), "%Y-%m-%d %H:%M:%S"
             )
-            playing_end = datetime.datetime.strptime(
+            playing_end = tcutil.parse_datetime(
                 info.get("end_time", ""), "%Y-%m-%d %H:%M:%S"
             )
             return start_dt == playing_start and end_dt == playing_end

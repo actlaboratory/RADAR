@@ -5,6 +5,7 @@ import datetime
 import threading
 
 import wx
+from tcutil import parse_datetime
 from views import programmanager
 from views import recordingWizzard
 import menuItemsStore
@@ -229,7 +230,7 @@ class ProgramInfoHandler:
         if ft_dt is None:
             start_time = info.get("start_time", "")
             try:
-                ft_dt = datetime.datetime.strptime(start_time, "%Y-%m-%d %H:%M:%S")
+                ft_dt = parse_datetime(start_time, "%Y-%m-%d %H:%M:%S")
             except (TypeError, ValueError):
                 return None
 
