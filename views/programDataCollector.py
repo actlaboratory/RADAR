@@ -11,10 +11,11 @@ import lxml.etree as ET
 import requests
 import urllib3
 import constants
+from tcutil import parse_datetime
 from views import premium
 from views import programmanager
 from views import radioManager
-from views.programCacheManager import ProgramCacheManager
+from views.programCacheManager import COLLECTED_KEY_PREFIX, ProgramCacheManager
 
 # 1放送局分の約2週間（過去7日〜6日先）を1リクエストで返す
 WEEKLY_PROGRAM_URL = programmanager.RADIKO_API_BASE + "/program/station/weekly/{station_id}.xml"
@@ -47,9 +48,6 @@ OUTCOME_PARTIAL = "partial"  # 通信エラーで取得できなかった局が�
 OUTCOME_ABORTED = "aborted"  # 失敗が続いたため打ち切った
 OUTCOME_STOPPED = "stopped"  # アプリ終了などで停止した
 OUTCOME_NOT_STARTED = "not_started"  # 局一覧が無い・打ち切り後の待機中などで始めなかった
-
-# 放送局ごとの収集済みマーカー（値は収集時のラジオ基準日）。中断後の再開時に取得済みの局を飛ばす
-COLLECTED_KEY_PREFIX = "collected:"
 
 # タイムフリー30（ダブルプラン）用に、8〜30日前の番組を補う収集の結果を通知する件数の目安。
 # 毎日起動していれば補う日付はほとんど無い（7日前だった日付は前日までに週間APIで取得済み）ため、
@@ -449,7 +447,7 @@ class ProgramDataCollector:
             from tcutil import CalendarUtil
             base_date = CalendarUtil().get_radio_base_datetime()
         elif isinstance(start_date, str):
-            base_date = datetime.datetime.strptime(start_date, '%Y%m%d')
+            base_date = parse_datetime(start_date, '%Y%m%d')
         else:
             base_date = start_date.replace(hour=0, minute=0, second=0, microsecond=0)
         base_date_str = base_date.strftime('%Y%m%d')
@@ -749,7 +747,7 @@ class ProgramDataCollector:
                 from tcutil import CalendarUtil
                 calendar_util = CalendarUtil()
                 today = calendar_util.get_radio_date()
-                tomorrow = (datetime.datetime.strptime(today, '%Y%m%d') + datetime.timedelta(days=1)).strftime('%Y%m%d')
+                tomorrow = (parse_datetime(today, '%Y%m%d') + datetime.timedelta(days=1)).strftime('%Y%m%d')
 
                 self.log.debug(f"Collecting data for today: {today}, tomorrow: {tomorrow}")
 

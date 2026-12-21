@@ -8,12 +8,14 @@ import threading
 from logging import getLogger
 import constants
 import globalVars
-from tcutil import CalendarUtil
+from tcutil import CalendarUtil, parse_datetime
 from views import programmanager
 from views import premium
 
 # 番組が無かった（放送休止など）ことを記録するメタデータのキー。タイムフリー30の補完で取り直さないため
 EMPTY_STATION_DATE_PREFIX = "empty:"
+# 放送局ごとの収集済みマーカー（値は収集時のラジオ基準日）。中断後の再開時に取得済みの局を飛ばす
+COLLECTED_KEY_PREFIX = "collected:"
 
 class ProgramCacheManager:
     """番組表データのSQLite3キャッシュ管理クラス"""
@@ -164,6 +166,11 @@ class ProgramCacheManager:
                 placeholders = ",".join("?" for _ in station_ids)
                 cursor.execute(f"DELETE FROM programs WHERE station_id NOT IN ({placeholders})", list(station_ids))
                 deleted_count = cursor.rowcount
+                # 収集済みマーカーも消す。残すと、同じ日に再びログインしたとき、番組を消した局が取得済みとみなされる
+                cursor.execute(
+                    f"DELETE FROM cache_metadata WHERE key LIKE ? AND key NOT IN ({placeholders})",
+                    [COLLECTED_KEY_PREFIX + "%"] + [COLLECTED_KEY_PREFIX + station_id for station_id in station_ids],
+                )
                 self.conn.commit()
                 if deleted_count:
                     self.log.info(f"Deleted {deleted_count} programs of stations no longer listed")
@@ -330,6 +337,28 @@ class ProgramCacheManager:
                 self.log.error(f"Failed to get metadata {key}: {e}")
                 return None
 
+    def get_collected_station_ids(self, base_date_str):
+        """ラジオ基準日 base_date_str の週間の収集が済んでいる放送局IDの集合を返す"""
+        with self.lock:
+            cursor = self.conn.cursor()
+            cursor.execute(
+                "SELECT key FROM cache_metadata WHERE key LIKE ? AND value = ?",
+                (COLLECTED_KEY_PREFIX + "%", base_date_str),
+            )
+            return {row[0][len(COLLECTED_KEY_PREFIX):] for row in cursor.fetchall()}
+
+    def get_last_update_datetime(self):
+        """すべての放送局の週間の収集が最後に完了した日時（パソコンの時刻）。無ければ None"""
+        with self.lock:
+            cursor = self.conn.cursor()
+            cursor.execute("SELECT updated_at FROM cache_metadata WHERE key = 'last_update'")
+            row = cursor.fetchone()
+        if not row or not row[0]:
+            return None
+        # CURRENT_TIMESTAMP は UTC で記録される
+        utc = parse_datetime(row[0], '%Y-%m-%d %H:%M:%S').replace(tzinfo=datetime.timezone.utc)
+        return utc.astimezone().replace(tzinfo=None)
+
     def set_metadata(self, key, value):
         """キャッシュメタデータの値を保存"""
         with self.lock:
@@ -387,7 +416,7 @@ class ProgramCacheManager:
                 self.log.debug(f"No programs found for date {date}, cache invalid")
                 return False
             
-            last_update_time = datetime.datetime.strptime(last_update[:8], '%Y%m%d')
+            last_update_time = parse_datetime(last_update[:8], '%Y%m%d')
             age = datetime.datetime.now() - last_update_time
             is_valid = age.total_seconds() < (max_age_hours * 3600)
             
@@ -470,8 +499,8 @@ class ProgramCacheManager:
                     return {
                         'start_date': result[0],
                         'end_date': result[1],
-                        'days_available': (datetime.datetime.strptime(result[1], '%Y%m%d') - 
-                                         datetime.datetime.strptime(result[0], '%Y%m%d')).days + 1
+                        'days_available': (parse_datetime(result[1], '%Y%m%d') - 
+                                         parse_datetime(result[0], '%Y%m%d')).days + 1
                     }
                 else:
                     return None

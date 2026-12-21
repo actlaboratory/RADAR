@@ -5,6 +5,7 @@ import datetime
 import threading
 
 import wx
+from tcutil import parse_datetime
 from views import programmanager
 from views import recordingWizzard
 import menuItemsStore
@@ -23,7 +24,8 @@ class ProgramInfoHandler:
         self.dscboxLabel = None
         # 別スレッドでの番組情報の取得ごとに進める。古い取得結果で新しい表示を上書きしないため
         self._info_request = 0
-        # 直前に表示したオンエア曲 (放送局ID, 曲)。取得し直す間も同じ局なら表示を残す
+        # 直前に表示したオンエア曲 ((放送局ID, 聴き逃しの番組の開始日時), 曲)。
+        # 取得し直す間も、同じ局の放送中どうし・同じ聴き逃し番組どうしなら表示を残す
         self._last_onair_music = (None, "")
 
     def setup_program_info_ui(self):
@@ -170,8 +172,9 @@ class ProgramInfoHandler:
             self._fill_program_details(info)
             return
         station_id = info.get("station_id") or getattr(self.events, "current_playing_station_id", None)
-        last_station_id, last_music = self._last_onair_music
-        info["onair_music"] = last_music if station_id and station_id == last_station_id else ""
+        last_key, last_music = self._last_onair_music
+        same_program = station_id and (station_id, self._get_timefree_start_dt(info)) == last_key
+        info["onair_music"] = last_music if same_program else ""
         self._fill_program_details(info)
         if not station_id:
             self._info_request += 1
@@ -186,7 +189,9 @@ class ProgramInfoHandler:
         """（別スレッド）番組情報にオンエア曲を加えて返す"""
         progs = programmanager.ProgramManager()
         if use_timefree:
-            music = self._get_onair_music_at_safely(progs, station_id, target_dt)
+            # 再生位置の日時が分からなければ、放送中の曲を出さずに空にする
+            since_dt = self._get_timefree_start_dt(info)
+            music = self._get_onair_music_at_safely(progs, station_id, target_dt, since_dt) if target_dt else ""
         else:
             music = self._get_onair_music_safely(progs, station_id)
         return dict(info, onair_music=music or "")
@@ -205,7 +210,8 @@ class ProgramInfoHandler:
         self.nplist.Append(("出演者", performer))
         if "onair_music" in info:
             self.nplist.Append(("オンエア曲", info["onair_music"]))
-            self._last_onair_music = (info.get("station_id"), info["onair_music"])
+            key = (info.get("station_id"), self._get_timefree_start_dt(info))
+            self._last_onair_music = (key, info["onair_music"])
 
         if description:
             self.DSCBOX.Enable()
@@ -224,14 +230,21 @@ class ProgramInfoHandler:
             return True
         return bool(info.get("ft_dt") or info.get("to_dt"))
 
-    def _get_timefree_onair_target_dt(self, info):
+    @staticmethod
+    def _get_timefree_start_dt(info):
+        """聴き逃しの番組の開始日時。放送中の番組情報など、分からなければ None"""
         ft_dt = info.get("ft_dt")
         if ft_dt is None:
-            start_time = info.get("start_time", "")
             try:
-                ft_dt = datetime.datetime.strptime(start_time, "%Y-%m-%d %H:%M:%S")
+                ft_dt = parse_datetime(info.get("start_time", ""), "%Y-%m-%d %H:%M:%S")
             except (TypeError, ValueError):
                 return None
+        return ft_dt
+
+    def _get_timefree_onair_target_dt(self, info):
+        ft_dt = self._get_timefree_start_dt(info)
+        if ft_dt is None:
+            return None
 
         position_sec = 0
         if hasattr(self.parent, "radio_manager"):
@@ -241,9 +254,9 @@ class ProgramInfoHandler:
                 pass
         return ft_dt + datetime.timedelta(seconds=position_sec)
 
-    def _get_onair_music_at_safely(self, progs, station_id, target_dt):
+    def _get_onair_music_at_safely(self, progs, station_id, target_dt, since_dt):
         try:
-            return progs.get_onair_music_at(station_id, target_dt=target_dt)
+            return progs.get_onair_music_at(station_id, target_dt=target_dt, since_dt=since_dt)
         except Exception as e:
             self.log.warning(f"Failed to get onair music at {target_dt}: {e}")
             return None

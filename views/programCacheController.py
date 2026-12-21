@@ -27,6 +27,10 @@ STATION_SCOPE_AREAFREE = "areafree"
 MAX_AUTO_RETRIES = 3
 AUTO_RETRY_DELAY_SEC = programDataCollector.ABORT_COOLDOWN_SEC + 5
 
+# いま行っている収集（get_collection_status の activity）
+ACTIVITY_WEEKLY = "weekly"  # 前後1週間分の収集
+ACTIVITY_BACKFILL = "backfill"  # タイムフリー30の補完（8〜30日前）
+
 class ProgramCacheController:
     """番組キャッシュの制御クラス（起動時チェック・例外処理）"""
 
@@ -53,6 +57,11 @@ class ProgramCacheController:
         self._retry_timer = None
         # タイムフリー30の補完の開始を通知したか（完了の通知を出すかどうかに使う）
         self._backfill_notified = False
+        # 取得状況の表示用。いま行っている収集（ACTIVITY_*）・自動再試行の予定時刻・直近の結果（OUTCOME_*）
+        self._activity = None
+        self._retry_at = None
+        self._weekly_outcome = None
+        self._backfill_outcome = None
         
         # 初期化を実行
         self._initialize_cache_system()
@@ -254,6 +263,7 @@ class ProgramCacheController:
                 self.data_collector.resume_backfill()
             # 収集中にログイン状態が変わった場合は、次回のチェックで再収集されるよう開始時点の範囲を記録する
             scope = self._current_station_scope()
+            self._activity = ACTIVITY_WEEKLY
             try:
                 if progress and self.data_collector:
                     self.data_collector.set_progress_callback(progress.report)
@@ -261,6 +271,7 @@ class ProgramCacheController:
                     force_refresh=force_refresh,
                     on_start=self._notify_collection_started if notify else None,
                 )
+                self._weekly_outcome = self.data_collector.last_outcome
                 if success:
                     self.last_update_date = CalendarUtil().get_radio_date()
                     if self.cache_manager:
@@ -271,6 +282,7 @@ class ProgramCacheController:
                         # バックグラウンドの収集では、続けてタイムフリー30の補完を行う
                         self._run_timefree30_backfill(notify)
             finally:
+                self._activity = None
                 if self.data_collector:
                     self.data_collector.set_progress_callback(None)
         if success and not notify:
@@ -283,6 +295,7 @@ class ProgramCacheController:
         if not self.data_collector or not premium.session.has_timefree30():
             return False
         self._backfill_notified = False
+        self._activity = ACTIVITY_BACKFILL
         try:
             collected = self.data_collector.collect_timefree30_backfill(
                 on_start=self._notify_backfill_started if notify else None,
@@ -290,7 +303,10 @@ class ProgramCacheController:
         except Exception as e:
             self.log.error(f"Timefree30 backfill failed: {e}")
             return False
+        finally:
+            self._activity = None
         outcome = self.data_collector.last_outcome
+        self._backfill_outcome = outcome
         if collected and self.search_engine is None:
             self._initialize_services()
         if notify and self._backfill_notified:
@@ -389,17 +405,20 @@ class ProgramCacheController:
         self.log.info(f"Scheduling program collection retry {self._retry_count}/{MAX_AUTO_RETRIES} in {AUTO_RETRY_DELAY_SEC}s")
         timer = threading.Timer(AUTO_RETRY_DELAY_SEC, self._run_auto_retry)
         timer.daemon = True
+        self._retry_at = datetime.datetime.now() + datetime.timedelta(seconds=AUTO_RETRY_DELAY_SEC)
         self._retry_timer = timer
         timer.start()
 
     def _cancel_auto_retry(self):
         timer = self._retry_timer
         self._retry_timer = None
+        self._retry_at = None
         if timer:
             timer.cancel()
 
     def _run_auto_retry(self):
         self._retry_timer = None
+        self._retry_at = None
         if self._cleanup_done:
             return
         try:
@@ -689,6 +708,37 @@ class ProgramCacheController:
             self.log.error(f"Force update failed: {e}")
             return False
     
+    def get_collection_status(self):
+        """番組データの取得状況を返す（通信はしない）。データベースを使えないときは None"""
+        cache_manager = self.cache_manager
+        if self._cleanup_done or not cache_manager:
+            return None
+        try:
+            station_ids = set(getattr(self.radio_manager, 'stid', None) or {})
+            base_date = CalendarUtil().get_radio_base_datetime()
+            timefree30 = premium.session.has_timefree30()
+            status = {
+                'activity': self._activity,
+                'weekly_done': len(station_ids & cache_manager.get_collected_station_ids(base_date.strftime('%Y%m%d'))),
+                'weekly_total': len(station_ids),
+                'weekly_outcome': self._weekly_outcome,
+                'timefree30': timefree30,
+                'backfill_done': 0,
+                'backfill_total': 0,
+                'backfill_outcome': self._backfill_outcome,
+                'last_updated_at': cache_manager.get_last_update_datetime(),
+                'retry_at': self._retry_at,
+            }
+            if timefree30:
+                dates = ProgramDataCollector.timefree30_backfill_dates(base_date)
+                cached = cache_manager.get_cached_station_dates(dates[-1], dates[0])
+                status['backfill_done'] = sum(1 for station_id, _date in cached if station_id in station_ids)
+                status['backfill_total'] = len(station_ids) * len(dates)
+            return status
+        except Exception as e:
+            self.log.error(f"Failed to get collection status: {e}")
+            return None
+
     def get_database_status(self):
         """データベースの状態を取得"""
         try:
