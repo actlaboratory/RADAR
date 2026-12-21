@@ -756,6 +756,7 @@ class ProgramManager:
     def _parse_onair_item_datetime(self, item):
         """noa feedの時刻属性を可能な範囲で解釈する。"""
         candidates = [
+            item.get("stamp"),
             item.get("time"),
             item.get("date"),
             item.get("onair_date"),
