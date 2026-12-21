@@ -716,7 +716,7 @@ class ProgramManager:
         return self._select_onair_music_from_items(items)
 
     def get_onair_music_at(self, station_id, target_dt=None):
-        """オンエア曲を取得。target_dt が与えられた場合は最も近い過去の曲を返す。"""
+        """オンエア曲を取得。target_dt が与えられた場合は最も近い過去の曲を返す（無ければ ""）。"""
         url = f'{self.getprogramlist()}/feed/pc/noa/{station_id}.xml'
         response = requests.get(url, headers={"User-Agent": constants.BROWSER_USER_AGENT}, timeout=10)
         response.raise_for_status()
@@ -739,10 +739,10 @@ class ProgramManager:
             if item_dt <= target_dt and (best_dt is None or item_dt > best_dt):
                 best = item
                 best_dt = item_dt
-        if best is not None:
-            return self._format_onair_item(best)
-
-        return self._format_onair_item(items[0])
+        if best is None:
+            # フィードには最近の曲しか無い。放送中の曲を代わりに返すと、再生中の番組と関係のない曲になる
+            return ""
+        return self._format_onair_item(best)
 
     def _format_onair_item(self, item):
         title = item.get("title", "")

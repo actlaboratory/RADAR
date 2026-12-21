@@ -187,7 +187,8 @@ class ProgramInfoHandler:
         """（別スレッド）番組情報にオンエア曲を加えて返す"""
         progs = programmanager.ProgramManager()
         if use_timefree:
-            music = self._get_onair_music_at_safely(progs, station_id, target_dt)
+            # 再生位置の日時が分からなければ、放送中の曲を出さずに空にする
+            music = self._get_onair_music_at_safely(progs, station_id, target_dt) if target_dt else ""
         else:
             music = self._get_onair_music_safely(progs, station_id)
         return dict(info, onair_music=music or "")
