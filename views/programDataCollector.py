@@ -23,8 +23,12 @@ DATE_PROGRAM_URL = programmanager.RADIKO_API_BASE + "/program/station/date/{date
 # radiko.jp/v3 は圧縮しないため、こちらを先に使い、使えないときだけ上の URL で取り直す
 COMPRESSED_WEEKLY_PROGRAM_URL = programmanager.RADIKO_PROGRAM_API_BASE + "/weekly/{station_id}.xml"
 COMPRESSED_DATE_PROGRAM_URL = programmanager.RADIKO_PROGRAM_API_BASE + "/date/{date}/station/{station_id}.xml"
+# 1日分を都道府県（エリア）単位でまとめて返す API。タイムフリー30の補完で使う。
+# エリアフリーの全110局は約40エリアの取得でそろうため、局ごとに取るよりリクエスト数が約3分の1になる
+AREA_DATE_PROGRAM_URL = programmanager.RADIKO_API_BASE + "/program/date/{date}/{area_id}.xml"
+COMPRESSED_AREA_DATE_PROGRAM_URL = programmanager.RADIKO_PROGRAM_API_BASE + "/date/{date}/area/{area_id}.xml"
 
-# radiko への負荷を抑えるため、リクエストの間隔を最低これだけ空ける
+# radiko への負荷を抑えるため、リクエストを送る間隔を最低これだけ空ける（前のリクエストを送った時刻から数える）
 REQUEST_INTERVAL_SEC = 1.0
 REQUEST_TIMEOUT_SEC = 15
 # 1リクエストあたりの再試行回数と、再試行前の待機（指数的に伸ばす）
@@ -68,6 +72,10 @@ class CollectionAborted(Exception):
     """収集の停止が要求された"""
 
 
+class _BackfillEnded(Exception):
+    """タイムフリー30が使えなくなったため補完を終える"""
+
+
 class ProgramDataCollector:
     """全放送局の番組データを収集・管理するクラス"""
 
@@ -81,6 +89,8 @@ class ProgramDataCollector:
         self.progress_callback = None
         self._stop_event = threading.Event()
         self._last_request_at = 0.0
+        # 接続を使い回し、リクエストごとの TLS 接続の確立を省く（1件あたり約0.7秒 → 約0.2秒）
+        self._session = requests.Session()
         # 1回の収集で送ったリクエスト数と開始時刻（ログ用。再試行も1回と数える）
         self._request_count = 0
         # 1回の収集で受け取ったバイト数（圧縮されていれば圧縮後の大きさ。ログ用）
@@ -131,7 +141,7 @@ class ProgramDataCollector:
         （圧縮した応答は Content-Length が無く、requests からは展開後の大きさしか分からないため）。
         """
         headers = {"User-Agent": constants.BROWSER_USER_AGENT, "Accept-Encoding": "gzip, deflate"}
-        with requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT_SEC, stream=True) as response:
+        with self._session.get(url, headers=headers, timeout=REQUEST_TIMEOUT_SEC, stream=True) as response:
             try:
                 body = response.raw.read(decode_content=False)
             except (urllib3.exceptions.HTTPError, OSError) as e:
@@ -221,6 +231,8 @@ class ProgramDataCollector:
             self._wait(self._last_request_at + REQUEST_INTERVAL_SEC - time.monotonic())
             retry_after = 0
             self._request_count += 1
+            # 応答を待った時間も間隔に含める（1秒に1回までのまま、応答待ちの分だけ速くなる）
+            self._last_request_at = time.monotonic()
             try:
                 response, body = self._get(url)
             except requests.RequestException as e:
@@ -239,8 +251,6 @@ class ProgramDataCollector:
                 retry_after_header = response.headers.get("Retry-After", "")
                 if retry_after_header.isdigit():
                     retry_after = int(retry_after_header)
-            finally:
-                self._last_request_at = time.monotonic()
 
             if attempt < MAX_RETRIES:
                 delay = max(RETRY_BASE_DELAY_SEC * (2 ** attempt), retry_after)
@@ -268,6 +278,41 @@ class ProgramDataCollector:
                     'description': (prog.findtext("desc") or "").strip(),
                 })
         return programs_by_date
+
+    def _collect_area_date(self, area_id, date):
+        """1エリア・1日分の番組を取得する。戻り値は {放送局ID: [番組]}。取得できなければ None"""
+        root = self._fetch_program_xml(
+            COMPRESSED_AREA_DATE_PROGRAM_URL.format(date=date, area_id=area_id),
+            AREA_DATE_PROGRAM_URL.format(date=date, area_id=area_id),
+        )
+        if root is None:
+            return None
+        programs_by_station = {}
+        for station in root.iter("station"):
+            station_id = station.get("id")
+            if station_id:
+                programs_by_station[station_id] = self._parse_programs_by_date(station).get(date, [])
+        return programs_by_station
+
+    @staticmethod
+    def _pick_backfill_area(remaining, station_areas, area_members, tried_areas):
+        """remaining の局を最も多く含むエリアを選ぶ。選べなければ None。
+
+        area_members はこの補完の中でエリアの応答に含まれていた局（2日目以降に使う）。
+        まだ取得していないエリアは、そこを本拠地とする局だけを含むとみなす。
+        """
+        scores = {}
+        for station_id in remaining:
+            area_id = station_areas.get(station_id)
+            if area_id and area_id not in tried_areas and area_id not in area_members:
+                scores[area_id] = scores.get(area_id, 0) + 1
+        for area_id, members in area_members.items():
+            if area_id not in tried_areas:
+                scores[area_id] = len(members.intersection(remaining))
+        best = max(scores, key=lambda area_id: scores[area_id], default=None)
+        if best is None or scores[best] == 0:
+            return None
+        return best
 
     def _collect_station_date(self, station_id, date):
         """単一放送局・単一日付の番組を取得する。取得できなければ None"""
@@ -560,45 +605,99 @@ class ProgramDataCollector:
             except Exception as e:
                 self.log.warning(f"on_start callback failed: {e}")
 
+        # 局の本拠地のエリア。取れなければ、従来どおり局ごとに取得する
+        station_areas = programmanager.get_station_area_ids()
+        if not station_areas:
+            self.log.warning("Station area list unavailable; backfilling per station")
+        area_members = {}
+        pending_by_date = {}
+        for station_id, date_str in pending:
+            pending_by_date.setdefault(date_str, []).append(station_id)
+
         collected = 0
         failed = 0
         consecutive_failures = 0
-        try:
-            for index, (station_id, date_str) in enumerate(pending, start=1):
-                if not premium.session.has_timefree30():
-                    # 収集中にログアウト・プラン変更があった
-                    self.log.info("timefree30 is no longer available; stopping backfill")
-                    break
-                if self._backfill_paused.is_set():
-                    # 週間の収集を先に行う。残りは週間の収集のあとに続きから取得する
-                    self.log.info(f"Timefree30 backfill paused for weekly collection ({self._request_stats()})")
-                    self.last_outcome = OUTCOME_STOPPED
-                    return collected > 0
-                station_name = self._get_station_name(station_id)
-                self._report_progress(
-                    index,
-                    len(pending),
-                    _("%(date)s %(station)s を取得中") % {"date": date_str, "station": station_name},
+        done = 0
+
+        def save(station_id, date_str, programs):
+            if programs:
+                self.cache_manager.replace_station_programs(
+                    station_id, self._get_station_name(station_id), {date_str: programs}
                 )
-                try:
-                    programs = self._collect_station_date(station_id, date_str)
-                except RequestFailed as e:
-                    self.log.warning(f"Failed to backfill {station_id} on {date_str}: {e}")
-                    failed += 1
-                    consecutive_failures += 1
-                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                        self._start_cooldown()
-                        self.last_outcome = OUTCOME_ABORTED
-                        self.last_failed_count = len(pending) - collected
+            else:
+                # 番組の無い日（放送休止・404 など）も、取り直さないよう記録する
+                self.cache_manager.mark_station_date_empty(station_id, date_str)
+
+        try:
+            for date_str in dates:
+                remaining = pending_by_date.get(date_str)
+                tried_areas = set()
+                while remaining:
+                    if not premium.session.has_timefree30():
+                        # 収集中にログアウト・プラン変更があった
+                        self.log.info("timefree30 is no longer available; stopping backfill")
+                        raise _BackfillEnded()
+                    if self._backfill_paused.is_set():
+                        # 週間の収集を先に行う。残りは週間の収集のあとに続きから取得する
+                        self.log.info(f"Timefree30 backfill paused for weekly collection ({self._request_stats()})")
+                        self.last_outcome = OUTCOME_STOPPED
                         return collected > 0
-                    continue
-                consecutive_failures = 0
-                if programs:
-                    self.cache_manager.replace_station_programs(station_id, station_name, {date_str: programs})
-                else:
-                    # 番組の無い日（放送休止・404 など）も、取り直さないよう記録する
-                    self.cache_manager.mark_station_date_empty(station_id, date_str)
-                collected += 1
+                    area_id = self._pick_backfill_area(remaining, station_areas, area_members, tried_areas)
+                    try:
+                        if area_id:
+                            tried_areas.add(area_id)
+                            self._report_progress(
+                                done + 1,
+                                len(pending),
+                                _("%(date)s の番組表を取得中") % {"date": date_str},
+                            )
+                            programs_by_station = self._collect_area_date(area_id, date_str)
+                            if programs_by_station is None:
+                                # このエリアでは取れなかった。本拠地の局は別のエリアか局ごとの取得に回る
+                                area_members[area_id] = set()
+                                consecutive_failures = 0
+                                continue
+                            area_members[area_id] = set(programs_by_station)
+                            got = [station_id for station_id in remaining if station_id in programs_by_station]
+                            for station_id in got:
+                                save(station_id, date_str, programs_by_station[station_id])
+                            remaining = [station_id for station_id in remaining if station_id not in programs_by_station]
+                            collected += len(got)
+                            done += len(got)
+                        else:
+                            # どのエリアの応答にも無い局は、局ごとに取得する
+                            station_id = remaining.pop(0)
+                            self._report_progress(
+                                done + 1,
+                                len(pending),
+                                _("%(date)s %(station)s を取得中")
+                                % {"date": date_str, "station": self._get_station_name(station_id)},
+                            )
+                            done += 1
+                            save(station_id, date_str, self._collect_station_date(station_id, date_str))
+                            collected += 1
+                    except RequestFailed as e:
+                        if area_id:
+                            # エリア単位の API の不調とみなし、この補完の残りは局ごとに取得する
+                            # （局ごとの API まで不調なら、そちらの失敗が続いて打ち切られる）
+                            self.log.warning(
+                                f"Failed to backfill area {area_id} on {date_str} ({e}); backfilling per station"
+                            )
+                            station_areas = {}
+                            area_members = {}
+                            continue
+                        self.log.warning(f"Failed to backfill {station_id} on {date_str}: {e}")
+                        consecutive_failures += 1
+                        failed += 1
+                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                            self._start_cooldown()
+                            self.last_outcome = OUTCOME_ABORTED
+                            self.last_failed_count = len(pending) - collected
+                            return collected > 0
+                        continue
+                    consecutive_failures = 0
+        except _BackfillEnded:
+            pass
         except CollectionAborted:
             self.log.info(f"Timefree30 backfill stopped ({self._request_stats()})")
             self.last_outcome = OUTCOME_STOPPED
@@ -692,4 +791,5 @@ class ProgramDataCollector:
         self.log.info("ProgramDataCollector.cleanup: stopping background collection")
         self._stop_event.set()
         self.stop_background_collection()
+        self._session.close()
         self.log.info("ProgramDataCollector.cleanup: done")
