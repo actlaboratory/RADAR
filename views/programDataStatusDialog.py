@@ -19,11 +19,11 @@ def describe_state(status):
 	if status is None:
 		return _("番組検索用のデータを読み込めないため、取得状況を表示できません。RADARを再起動してください")
 	if status["weekly_active"] and status["backfill_active"]:
-		return _("前後1週間と、8〜30日前の番組情報を取得しています")
+		return _("前後1週間と、過去30日間の番組情報を取得しています")
 	if status["weekly_active"]:
 		return _("前後1週間の番組情報を取得しています")
 	if status["backfill_active"]:
-		return _("8〜30日前の番組情報を取得しています")
+		return _("過去30日間の番組情報を取得しています")
 	if not status["weekly_total"]:
 		return _("放送局の一覧がまだ取得できていないため、番組情報を取得できません")
 	if status["weekly_done"] < status["weekly_total"]:
@@ -36,8 +36,8 @@ def describe_state(status):
 		return _("まだ取得していない番組情報があります。次回起動時に続きを取得します")
 	if status["timefree30"] and status["backfill_done"] < status["backfill_total"]:
 		if status["backfill_outcome"] in _FAILED_OUTCOMES:
-			return _("通信エラーのため8〜30日前の一部を取得できませんでした。次回起動時に続きを取得します")
-		return _("8〜30日前に、まだ取得していない番組情報があります。次回起動時に続きを取得します")
+			return _("通信エラーのため過去30日間の番組情報の一部を取得できませんでした。次回起動時に続きを取得します")
+		return _("過去30日間の番組情報に、まだ取得していない分があります。次回起動時に続きを取得します")
 	return _("取得が完了しています")
 
 
@@ -53,7 +53,7 @@ def build_status_rows(status):
 		))
 	if status["backfill_total"]:
 		rows.append((
-			_("8〜30日前の番組情報"),
+			_("過去30日間の番組情報"),
 			_("%(total)d件中 %(done)d件 取得済み、%(percent)dパーセント") % {
 				"total": status["backfill_total"],
 				"done": status["backfill_done"],
@@ -63,7 +63,7 @@ def build_status_rows(status):
 		))
 	updated_at = status["last_updated_at"]
 	rows.append((
-		_("更新が最後に完了した日時"),
+		_("最終更新日時"),
 		updated_at.strftime("%Y/%m/%d %H:%M") if updated_at else _("まだ完了していません"),
 	))
 	if status["retry_at"] and status["weekly_done"] < status["weekly_total"]:
