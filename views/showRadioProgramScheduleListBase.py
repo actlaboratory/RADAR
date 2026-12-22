@@ -84,7 +84,7 @@ class ShowSchedule(BaseDialog):
         self.cmb.Bind(wx.EVT_COMBOBOX, self.show_programlist)
         row_creator.AddSpace(20)
         self.show_past_chk = row_creator.checkbox(
-            self._past_dates_label(),
+            _("過去の番組を表示"),
             event=self.onTogglePastProgramDates
         )
         self.show_past_chk.SetValue(constants.SHOW_PAST_WEEK_DATES_DEFAULT)
@@ -96,12 +96,6 @@ class ShowSchedule(BaseDialog):
         if now.hour < 5:
             return now.date() - datetime.timedelta(days=1)
         return now.date()
-
-    def _past_dates_label(self):
-        """過去の日付を表示するチェックボックスの表記。聴き逃しで聴ける期間（契約プランで変わる）に合わせる"""
-        if premium.session.get_timefree_days() == premium.TIMEFREE30_DAYS:
-            return _("過去30日間の日付を表示")
-        return _("過去1週間の日付を表示")
 
     def _build_past_dates(self):
         base_date = self._get_radio_base_date()
@@ -135,11 +129,6 @@ class ShowSchedule(BaseDialog):
 
     def onTogglePastProgramDates(self, event):
         include_past = self.show_past_chk.GetValue()
-        # ダイアログを開いたあとにログイン・ログアウトや契約の確認があった場合に合わせる
-        label = self._past_dates_label()
-        if self.show_past_chk.GetLabel() != label:
-            self.show_past_chk.SetLabel(label)
-            self.panel.Layout()
         self._rebuild_date_values(include_past)
         self.show_programlist(focus_program_list=False)
 
