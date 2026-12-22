@@ -26,6 +26,8 @@ STATION_SCOPE_AREAFREE = "areafree"
 # 再試行までの待ち時間（収集器の打ち切り後の待機が明けてから始める）
 MAX_AUTO_RETRIES = 3
 AUTO_RETRY_DELAY_SEC = programDataCollector.ABORT_COOLDOWN_SEC + 5
+# 起動したまま朝5時をまたいだか（ラジオの日付が変わったか）を確かめる間隔
+DATE_CHECK_INTERVAL_SEC = 60
 
 class ProgramCacheController:
     """番組キャッシュの制御クラス（起動時チェック・例外処理）"""
@@ -57,6 +59,12 @@ class ProgramCacheController:
         self._retry_timer = None
         # タイムフリー30の補完の開始を通知したか（完了の通知を出すかどうかに使う）
         self._backfill_notified = False
+        # タイムフリー30の補完の自動再試行（何回目か・待機中のタイマー・予定時刻）
+        self._backfill_retry_count = 0
+        self._backfill_retry_timer = None
+        self._backfill_retry_at = None
+        # 終了処理で、ラジオの日付の監視を止める
+        self._stop_event = threading.Event()
         # 取得状況の表示用。いま行っている収集・自動再試行の予定時刻・直近の結果（OUTCOME_*）
         self._weekly_active = False
         self._backfill_active = False
@@ -66,6 +74,7 @@ class ProgramCacheController:
         
         # 初期化を実行
         self._initialize_cache_system()
+        self._start_radio_date_watcher()
     
     def _initialize_cache_system(self):
         """キャッシュシステムの初期化"""
@@ -308,13 +317,68 @@ class ProgramCacheController:
             self._backfill_outcome = outcome
         if collected and self.search_engine is None:
             self._initialize_services()
+        retry_message = self._handle_backfill_outcome(outcome)
         if self._backfill_notified:
             if outcome == programDataCollector.OUTCOME_COMPLETED:
                 self._notify(_("過去30日間の番組情報の取得が完了しました。番組検索で過去30日間の番組を検索できます。"))
             elif outcome in (programDataCollector.OUTCOME_ABORTED, programDataCollector.OUTCOME_PARTIAL):
-                self._notify(_("過去30日間の番組情報の一部を取得できませんでした。次回起動時に続きを取得します。"))
+                self._notify(_("過去30日間の番組情報の一部を取得できませんでした。") + retry_message)
         self._backfill_notified = False
         return collected
+
+    def _handle_backfill_outcome(self, outcome):
+        """（_backfill_lock を持って呼ぶ）補完が打ち切り・一部失敗で終わったら、時間をおいて再試行を予約する。
+
+        戻り値は、失敗の通知に添える再試行の予定の説明。
+        """
+        if outcome in (programDataCollector.OUTCOME_COMPLETED, programDataCollector.OUTCOME_UP_TO_DATE):
+            self._cancel_backfill_retry()
+            self._backfill_retry_count = 0
+            return ""
+        if outcome not in (programDataCollector.OUTCOME_ABORTED, programDataCollector.OUTCOME_PARTIAL):
+            # 停止要求・ログアウトや、始められなかった場合は再試行しない
+            return ""
+        if self._cleanup_done:
+            return ""
+        if self._backfill_retry_count < MAX_AUTO_RETRIES:
+            self._cancel_backfill_retry()
+            self._backfill_retry_count += 1
+            self._start_backfill_retry_timer(AUTO_RETRY_DELAY_SEC)
+            return _("%(minutes)d分後に再試行します。") % {"minutes": round(AUTO_RETRY_DELAY_SEC / 60)}
+        self.log.warning(f"Timefree30 backfill still failing after {MAX_AUTO_RETRIES} auto retries; giving up until next startup")
+        self._cancel_backfill_retry()
+        self._backfill_retry_count = 0
+        return _("次回起動時に続きを取得します。")
+
+    def _start_backfill_retry_timer(self, delay):
+        self.log.info(f"Scheduling timefree30 backfill retry {self._backfill_retry_count}/{MAX_AUTO_RETRIES} in {delay:.0f}s")
+        timer = threading.Timer(delay, self._run_backfill_retry)
+        timer.daemon = True
+        self._backfill_retry_at = datetime.datetime.now() + datetime.timedelta(seconds=delay)
+        self._backfill_retry_timer = timer
+        timer.start()
+
+    def _cancel_backfill_retry(self):
+        timer = self._backfill_retry_timer
+        self._backfill_retry_timer = None
+        self._backfill_retry_at = None
+        if timer:
+            timer.cancel()
+
+    def _run_backfill_retry(self):
+        self._backfill_retry_timer = None
+        self._backfill_retry_at = None
+        if self._cleanup_done:
+            return
+        remaining = programDataCollector.cooldown_remaining()
+        if remaining > 0:
+            # 並行している前後1週間の取得が打ち切られて待機中になった。明けてから再試行する
+            self._start_backfill_retry_timer(remaining + 5)
+            return
+        self.log.info(f"Retrying timefree30 backfill ({self._backfill_retry_count}/{MAX_AUTO_RETRIES})")
+        if not self.schedule_timefree30_backfill():
+            # ログアウト・プラン変更でタイムフリー30が使えなくなった
+            self._backfill_retry_count = 0
 
     def _notify_backfill_started(self, pending_count):
         self._backfill_notified = True
@@ -350,6 +414,34 @@ class ProgramCacheController:
 
         threading.Thread(target=run, name="Timefree30Backfill", daemon=True).start()
         return True
+
+    def _start_radio_date_watcher(self):
+        """起動したまま朝5時をまたいだら（ラジオの日付が変わったら）、番組情報を取得し直すよう監視を始める"""
+        threading.Thread(target=self._watch_radio_date, name="ProgramCacheDateWatcher", daemon=True).start()
+
+    def _watch_radio_date(self):
+        current = self.startup_date
+        while not self._stop_event.wait(DATE_CHECK_INTERVAL_SEC):
+            try:
+                today = CalendarUtil().get_radio_date()
+                if today == current:
+                    continue
+                self.log.info(f"Radio date changed ({current} -> {today}); recollecting program cache")
+                current = today
+                self._on_radio_date_changed()
+            except Exception as e:
+                self._log_background_error("Radio date check", e)
+
+    def _on_radio_date_changed(self):
+        """ラジオの日付が変わったとき、前後1週間の番組を取得し直す（8〜30日前の抜けの確認も続けて行われる）"""
+        if self._cleanup_done or not self.cache_manager or not self.data_collector:
+            return
+        # 前日の基準日での再試行の予定は、新しい日付での取得に置き換える
+        self._cancel_auto_retry()
+        self._retry_count = 0
+        self._cancel_backfill_retry()
+        self._backfill_retry_count = 0
+        self._schedule_weekly_update_background()
 
     def _log_background_error(self, name, error):
         if self._cleanup_done:
@@ -742,6 +834,7 @@ class ProgramCacheController:
                 'backfill_outcome': self._backfill_outcome,
                 'last_updated_at': cache_manager.get_last_update_datetime(),
                 'retry_at': self._retry_at,
+                'backfill_retry_at': self._backfill_retry_at,
             }
             if timefree30:
                 dates = ProgramDataCollector.timefree30_backfill_dates(base_date)
@@ -791,7 +884,9 @@ class ProgramCacheController:
         self._cleanup_done = True
         self.log.info("ProgramCacheController.cleanup: starting (stop collection, close DB)")
         try:
+            self._stop_event.set()
             self._cancel_auto_retry()
+            self._cancel_backfill_retry()
             if self.data_collector:
                 self.data_collector.cleanup()
             backfill_collector = self._backfill_collector
