@@ -771,7 +771,11 @@ class ProgramDataCollector:
                         continue
                     consecutive_failures = 0
         except _BackfillEnded:
-            pass
+            # ログアウト・プラン変更で途中で終えた。完了とは扱わない（完了の通知を出さない）
+            self.log.info(f"Timefree30 backfill ended: {collected} collected ({self._request_stats()})")
+            self.last_failed_count = failed
+            self.last_outcome = OUTCOME_STOPPED
+            return collected > 0
         except CollectionAborted:
             self.log.info(f"Timefree30 backfill stopped ({self._request_stats()})")
             self.last_outcome = OUTCOME_STOPPED
