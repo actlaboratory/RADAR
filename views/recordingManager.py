@@ -82,9 +82,13 @@ class RecordingManagerDialog(BaseDialog):
         self.active_lst.InsertColumn(0, _("放送局"), width=200)
         self.active_lst.InsertColumn(1, _("番組名"), width=330)
         self.active_lst.InsertColumn(2, _("開始時刻"), width=120)
-        self.active_lst.InsertColumn(3, _("状態"), width=100)
+        self.active_lst.InsertColumn(3, _("状態"), width=120)
         self.active_lst.InsertColumn(4, _("進捗"), width=180)
         self.active_lst.InsertColumn(5, _("ファイル名"), width=360)
+        # 文字の大きさによっては固定の幅では収まらないため、表示しうる文字列の幅に合わせて広げる
+        self._fit_column_width(self.active_lst, 2, [_("開始時刻"), "00:00:00"])
+        self._fit_column_width(self.active_lst, 3, [_("状態"), _("録音中"), _("結合中"), _("変換中")])
+        self._fit_column_width(self.active_lst, 4, [_("進捗"), _("{percent}% ({done}分/{total}分)").format(percent=100, done=999, total=999)])
 
         self.completed_lst, _lbl = tab.listCtrl(_("完了した録音"), size=(800, 200), sizerFlag=wx.ALL|wx.EXPAND)
         self.completed_lst.InsertColumn(0, _("放送局"), width=200)
@@ -201,6 +205,16 @@ class RecordingManagerDialog(BaseDialog):
         if key not in self._fallback_start_times:
             self._fallback_start_times[key] = datetime.datetime.now().strftime("%H:%M:%S")
         return self._fallback_start_times[key]
+
+    def _fit_column_width(self, list_ctrl, col, samples):
+        """samples のどれもが省略されずに収まるよう、列の幅を広げる（狭めはしない）"""
+        try:
+            text_width = max(list_ctrl.GetTextExtent(s)[0] for s in samples)
+            width = text_width + list_ctrl.FromDIP(20)
+            if width > list_ctrl.GetColumnWidth(col):
+                list_ctrl.SetColumnWidth(col, width)
+        except Exception as e:
+            self.log.debug(f"Failed to fit column width: {e}")
 
     def _update_list_cells(self, list_ctrl, rows, fixed_columns):
         """行の並びが前回と同じ（fixed_columns の列が一致する）なら、変わったセルだけ書き換えて True を返す"""
