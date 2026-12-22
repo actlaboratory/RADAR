@@ -35,6 +35,8 @@ def describe_state(status):
 			return _("今日の分にまだ更新していません。番組検索の[データ更新]ボタンで更新できます")
 		return _("まだ取得していない番組情報があります。次回起動時に続きを取得します")
 	if status["timefree30"] and status["backfill_done"] < status["backfill_total"]:
+		if status["backfill_retry_at"]:
+			return _("通信エラーのため過去30日間の番組情報の一部を取得できませんでした。再試行を待っています")
 		if status["backfill_outcome"] in _FAILED_OUTCOMES:
 			return _("通信エラーのため過去30日間の番組情報の一部を取得できませんでした。次回起動時に続きを取得します")
 		return _("過去30日間の番組情報に、まだ取得していない分があります。次回起動時に続きを取得します")
@@ -67,7 +69,9 @@ def build_status_rows(status):
 		updated_at.strftime("%Y/%m/%d %H:%M") if updated_at else _("まだ完了していません"),
 	))
 	if status["retry_at"] and status["weekly_done"] < status["weekly_total"]:
-		rows.append((_("次の再試行の予定"), status["retry_at"].strftime("%H:%M")))
+		rows.append((_("前後1週間の次の再試行の予定"), status["retry_at"].strftime("%H:%M")))
+	if status["backfill_retry_at"] and status["backfill_done"] < status["backfill_total"]:
+		rows.append((_("過去30日間の次の再試行の予定"), status["backfill_retry_at"].strftime("%H:%M")))
 	return rows
 
 
