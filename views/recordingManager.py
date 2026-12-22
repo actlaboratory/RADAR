@@ -83,7 +83,12 @@ class RecordingManagerDialog(BaseDialog):
         self.active_lst.InsertColumn(1, _("番組名"), width=330)
         self.active_lst.InsertColumn(2, _("開始時刻"), width=120)
         self.active_lst.InsertColumn(3, _("状態"), width=120)
-        self.active_lst.InsertColumn(4, _("ファイル名"), width=420)
+        self.active_lst.InsertColumn(4, _("進捗"), width=180)
+        self.active_lst.InsertColumn(5, _("ファイル名"), width=360)
+        # 文字の大きさによっては固定の幅では収まらないため、表示しうる文字列の幅に合わせて広げる
+        self._fit_column_width(self.active_lst, 2, [_("開始時刻"), "00:00:00"])
+        self._fit_column_width(self.active_lst, 3, [_("状態"), _("録音中"), _("結合中"), _("変換中")])
+        self._fit_column_width(self.active_lst, 4, [_("進捗"), _("{percent}% ({done}分/{total}分)").format(percent=100, done=999, total=999)])
 
         self.completed_lst, _lbl = tab.listCtrl(_("完了した録音"), size=(800, 200), sizerFlag=wx.ALL|wx.EXPAND)
         self.completed_lst.InsertColumn(0, _("放送局"), width=200)
@@ -201,6 +206,50 @@ class RecordingManagerDialog(BaseDialog):
             self._fallback_start_times[key] = datetime.datetime.now().strftime("%H:%M:%S")
         return self._fallback_start_times[key]
 
+    def _fit_column_width(self, list_ctrl, col, samples):
+        """samples のどれもが省略されずに収まるよう、列の幅を広げる（狭めはしない）"""
+        try:
+            text_width = max(list_ctrl.GetTextExtent(s)[0] for s in samples)
+            width = text_width + list_ctrl.FromDIP(20)
+            if width > list_ctrl.GetColumnWidth(col):
+                list_ctrl.SetColumnWidth(col, width)
+        except Exception as e:
+            self.log.debug(f"Failed to fit column width: {e}")
+
+    def _update_list_cells(self, list_ctrl, rows, fixed_columns):
+        """行の並びが前回と同じ（fixed_columns の列が一致する）なら、変わったセルだけ書き換えて True を返す"""
+        rows = [tuple(str(value) for value in row) for row in rows]
+        old_rows = self._list_rows.get(id(list_ctrl))
+        if old_rows is None or len(old_rows) != len(rows) or list_ctrl.GetItemCount() != len(rows):
+            return False
+        for old, new in zip(old_rows, rows):
+            if len(old) != len(new) or any(old[c] != new[c] for c in fixed_columns):
+                return False
+        for row_idx, (old, new) in enumerate(zip(old_rows, rows)):
+            for col, value in enumerate(new):
+                if old[col] != value:
+                    list_ctrl.SetItem(row_idx, col, value)
+        self._list_rows[id(list_ctrl)] = rows
+        return True
+
+    def _format_progress(self, progress):
+        """録音の進み具合を (状態, 進捗) の表示文字列にする"""
+        if not progress:
+            # ライブ録音は終わりまでの長さが決まっていない
+            return _("録音中"), "-"
+        phase, done, total = progress
+        percent = int(done * 100 / total) if total > 0 else 0
+        percent = max(0, min(percent, 100))
+        if phase == "merging":
+            return _("結合中"), "-"
+        if phase == "converting":
+            return _("変換中"), f"{percent}%"
+        return _("録音中"), _("{percent}% ({done}分/{total}分)").format(
+            percent=percent,
+            done=int(done // 60),
+            total=int((total + 59) // 60),
+        )
+
     def _update_active_list(self):
         rows = []
         for entry in self.active_recorders:
@@ -215,7 +264,12 @@ class RecordingManagerDialog(BaseDialog):
                     start_time = self._fallback_start_time(recorder)
             else:
                 start_time = self._fallback_start_time(recorder)
-            rows.append((station_name, program_title, start_time, _("録音中"), file_name))
+            status, progress = self._format_progress(entry.get("progress"))
+            rows.append((station_name, program_title, start_time, status, progress, file_name))
+        # 進捗だけが変わったときは行を作り直さず、変わったセルだけ書き換える。
+        # 作り直すと選択位置が戻り、スクリーンリーダーが一覧を読み直してしまうため
+        if self._update_list_cells(self.active_lst, rows, fixed_columns=(0, 1, 2, 5)):
+            return
         if not self._replace_list_rows(self.active_lst, rows):
             return
 

@@ -119,6 +119,28 @@ def _is_non_retryable_error(error_text):
     )
 
 
+def _consume_ffmpeg_progress(stream, on_seconds):
+    """ffmpeg の -progress pipe:1 の出力を読み、書き出し済みの秒数を on_seconds に渡す。
+
+    EOF まで読み切る（読まずに放置するとパイプが詰まり ffmpeg が止まるため）。
+    """
+    try:
+        for raw in iter(stream.readline, b""):
+            line = raw.decode(errors="replace").strip()
+            key, sep, value = line.partition("=")
+            # out_time_ms も中身はマイクロ秒。古い ffmpeg には out_time_us がない
+            if not sep or key not in ("out_time_us", "out_time_ms"):
+                continue
+            try:
+                micro = int(value)
+            except ValueError:
+                continue  # 開始直後は N/A が来る
+            if micro >= 0:
+                on_seconds(micro / 1_000_000)
+    except Exception:
+        pass
+
+
 def _fetch_live_source(station_id):
     """認証し直して、ライブ録音用の (URL, ヘッダー) を取得する（古いトークンを使い回さない）"""
     return programmanager.ProgramManager().get_authenticated_stream_url(station_id)
@@ -175,6 +197,18 @@ class Recorder:
         self._ffmpeg_path = None
         self._finalize_lock = threading.Lock()
         self._output_finalized = False
+        # 長さの決まった録音（聴き逃し）で、書き出し済みの秒数
+        self._progress_seconds = 0.0
+
+    def get_progress(self):
+        """長さの決まった録音の進み具合を (段階, 済んだ秒数, 全体の秒数) で返す。ライブ録音は None"""
+        if not self.recording_seconds:
+            return None
+        total = float(self.recording_seconds)
+        return ("recording", min(self._progress_seconds, total), total)
+
+    def _set_progress_seconds(self, seconds):
+        self._progress_seconds = seconds
 
     def _wait_stderr_drain(self, timeout=2.0):
         """stderr 読み取りスレッドが追いつくまで待つ（プロセス終了直後の取りこぼし防止）"""
@@ -370,15 +404,22 @@ class Recorder:
                 startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
                 startupinfo.wShowWindow = subprocess.SW_HIDE
 
+            self._progress_seconds = 0.0
             self.process = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.PIPE if self.recording_seconds else subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 startupinfo=startupinfo,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
                 env=_spawn_proxy_env(),
             )
+            if self.recording_seconds:
+                threading.Thread(
+                    target=_consume_ffmpeg_progress,
+                    args=(self.process.stdout, self._set_progress_seconds),
+                    daemon=True,
+                ).start()
             # 終了時刻のない録音は、本体が強制終了されると ffmpeg が録音し続けてしまうため道連れにする。
             # -t 指定があれば ffmpeg は自分で終了し、本体が落ちてもファイルを最後まで完成させる。
             if not self.recording_seconds:
@@ -515,6 +556,10 @@ class Recorder:
             "-nostats",
             "-y",
             "-loglevel", "error",
+        ] + (
+            # 長さの決まった録音は、進み具合を表示するため書き出し済みの時間を標準出力に出させる
+            ["-progress", "pipe:1"] if self.recording_seconds else []
+        ) + [
             "-fflags", "+discardcorrupt",
             "-user_agent", constants.BROWSER_USER_AGENT,
         ] + (
@@ -808,6 +853,25 @@ class TimefreeChunkedRecordingHandle:
         self._proc_lock = threading.Lock()
         self._done = False
         self._completion_cancelled = False
+        # 進み具合: 段階（recording / merging / converting）、取得し終えた区間の秒数、実行中の ffmpeg が書き出した秒数
+        self._total_seconds = float(sum(s[2] for s in segments))
+        self._phase = "recording"
+        self._finished_seconds = 0.0
+        self._current_seconds = 0.0
+
+    def get_progress(self):
+        """進み具合を (段階, 済んだ秒数, 全体の秒数) で返す"""
+        total = self._total_seconds
+        if self._phase == "recording":
+            done = self._finished_seconds + self._current_seconds
+        elif self._phase == "converting":
+            done = self._current_seconds
+        else:
+            done = total
+        return (self._phase, max(0.0, min(done, total)), total)
+
+    def _set_current_seconds(self, seconds):
+        self._current_seconds = seconds
 
     def is_recording(self):
         if self._done:
@@ -859,7 +923,8 @@ class TimefreeChunkedRecordingHandle:
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
+            # -progress pipe:1 の出力を読むため
+            stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             startupinfo=startupinfo,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
@@ -900,11 +965,33 @@ class TimefreeChunkedRecordingHandle:
         return cmd
 
     def _run_ffmpeg(self, cmd):
+        # 書き出した時間を標準出力に出させ、進み具合に使う。-i より前に置く（グローバルオプション）
+        cmd = [cmd[0], "-progress", "pipe:1"] + list(cmd[1:])
+        self._current_seconds = 0.0
         proc = self._popen_ffmpeg(cmd)
         with self._proc_lock:
             self._proc = proc
         try:
-            _, err_b = proc.communicate()
+            progress_thread = threading.Thread(
+                target=_consume_ffmpeg_progress,
+                args=(proc.stdout, self._set_current_seconds),
+                daemon=True,
+            )
+            progress_thread.start()
+            # 以前の communicate() と同じく、標準入力はすぐ閉じる
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            err_b = proc.stderr.read()
+            proc.wait()
+            progress_thread.join(timeout=2)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    if pipe:
+                        pipe.close()
+                except Exception:
+                    pass
             err = (err_b or b"").decode(errors="replace")
             if proc.returncode != 0:
                 if self._stop.is_set():
@@ -953,8 +1040,11 @@ class TimefreeChunkedRecordingHandle:
                         # 通信が戻っていない可能性がある。今のトークンのまま次の試行に任せる
                         self.logger.warning("failed to refresh auth for timefree chunk retry: %r", e)
                 chunk_paths.append(part)
+                self._current_seconds = 0.0
+                self._finished_seconds += sec
             if self._stop.is_set():
                 raise RecordingCancelledError("聴き逃し録音が中断されました。")
+            self._phase = "merging"
             list_path = os.path.join(tmp, "concat.txt")
             with open(list_path, "w", encoding="utf-8") as f:
                 for pth in chunk_paths:
@@ -997,6 +1087,7 @@ class TimefreeChunkedRecordingHandle:
                 ]
                 transcode_cmd.extend(_ffmpeg_output_quality_args(self.filetype))
                 transcode_cmd.append(final)
+                self._phase = "converting"
                 self._run_ffmpeg(transcode_cmd)
             self.logger.info("Timefree chunked recording completed: %s", final)
             self.manager.append_manual_completed_recording(
@@ -1567,10 +1658,20 @@ class RecorderManager:
                     "station_id": r.get("station_id"),
                     "program_title": r.get("program_title"),
                     "start_time": r.get("start_time"),
+                    "progress": self._get_recorder_progress(r["recorder"]),
                 }
                 for r in self.recorders
                 if self._is_recorder_active(r["recorder"])
             ]
+
+    def _get_recorder_progress(self, recorder):
+        """録音の進み具合 (段階, 済んだ秒数, 全体の秒数)。分からない録音（ライブなど）は None"""
+        try:
+            get_progress = getattr(recorder, "get_progress", None)
+            return get_progress() if get_progress else None
+        except Exception as e:
+            self.logger.debug(f"Failed to get recorder progress: {e}")
+            return None
 
     def get_station_recorders(self, station_id):
         """指定された放送局の録音一覧を取得"""
