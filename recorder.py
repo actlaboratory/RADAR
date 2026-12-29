@@ -93,6 +93,9 @@ RETRY_STABLE_RESET_SECONDS = 60
 HLS_INPUT_OPTIONS = ("-http_seekable", "0", "-seekable", "0")
 # 聴き逃し録音の1区間あたりの取得試行回数
 TIMEFREE_CHUNK_MAX_ATTEMPTS = 4
+# 取得した音声が区間の長さよりこの秒数以上短ければ、途中が欠けたとみなして取得し直す。
+# ffmpeg は配信の一部（5秒ごとの音声）を取得できなくても、読み飛ばして正常終了するため
+TIMEFREE_CHUNK_SHORT_TOLERANCE_SECONDS = 3
 
 # ffmpeg 起動検証: 入力オープン失敗などで即終了する場合はここで検出し、録音開始成功とみなさない
 RECORDER_STARTUP_MIN_STABLE_SECONDS = 2.5  # この秒数連続でプロセスが生存し、かつ致命stderrが無いことを確認
@@ -862,6 +865,8 @@ class TimefreeChunkedRecordingHandle:
         self._phase = "recording"
         self._finished_seconds = 0.0
         self._current_seconds = 0.0
+        # 取得し直しても埋まらなかった音声の秒数
+        self._missing_seconds = 0.0
 
     def get_progress(self):
         """進み具合を (段階, 済んだ秒数, 全体の秒数) で返す"""
@@ -1020,22 +1025,40 @@ class TimefreeChunkedRecordingHandle:
                 if self._stop.is_set():
                     raise RecordingCancelledError("聴き逃し録音が中断されました。")
                 part = os.path.join(tmp, f"part{i:04d}.m4a")
+                # 欠けのある取得結果のうち最も長いもの。取得し直しても埋まらなければこれを使う
+                partial = os.path.join(tmp, f"partial{i:04d}.m4a")
+                partial_seconds = None
                 self.logger.info("timefree chunk %s/%s (%ss)", i + 1, len(self.segments), sec)
                 for attempt in range(1, TIMEFREE_CHUNK_MAX_ATTEMPTS + 1):
                     cmd = self._build_chunk_command(ffmpeg_path, url, refreshed_headers or hdr, sec, part)
                     try:
                         self._run_ffmpeg(cmd)
-                        break
+                        got = self._current_seconds
+                        if self._stop.is_set() or got > sec - TIMEFREE_CHUNK_SHORT_TOLERANCE_SECONDS:
+                            break
+                        if os.path.isfile(part) and (partial_seconds is None or got > partial_seconds):
+                            os.replace(part, partial)
+                            partial_seconds = got
+                        error = f"audio is incomplete ({got:.1f}s of {sec}s)"
                     except RecordingCancelledError:
                         raise
                     except RecorderError as e:
-                        if attempt >= TIMEFREE_CHUNK_MAX_ATTEMPTS:
-                            raise
-                        wait = _retry_wait_seconds(attempt)
-                        self.logger.warning(
-                            "timefree chunk %s/%s failed (attempt %s/%s); retrying in %ss: %s",
-                            i + 1, len(self.segments), attempt, TIMEFREE_CHUNK_MAX_ATTEMPTS, wait, e,
+                        error = e
+                    if attempt >= TIMEFREE_CHUNK_MAX_ATTEMPTS:
+                        if partial_seconds is None:
+                            raise RecorderError(str(error))
+                        self.logger.error(
+                            "timefree chunk %s/%s is still incomplete; using %.1fs of %ss",
+                            i + 1, len(self.segments), partial_seconds, sec,
                         )
+                        part = partial
+                        self._missing_seconds += sec - partial_seconds
+                        break
+                    wait = _retry_wait_seconds(attempt)
+                    self.logger.warning(
+                        "timefree chunk %s/%s failed (attempt %s/%s); retrying in %ss: %s",
+                        i + 1, len(self.segments), attempt, TIMEFREE_CHUNK_MAX_ATTEMPTS, wait, error,
+                    )
                     if self._stop.wait(wait):
                         raise RecordingCancelledError("聴き逃し録音が中断されました。")
                     try:
@@ -1103,6 +1126,17 @@ class TimefreeChunkedRecordingHandle:
                 station_id=self.station_id,
                 program_title=self.program_title,
             )
+            if self._missing_seconds:
+                try:
+                    notification_notify(
+                        title="録音に欠けがあります",
+                        message=f"{self.info} の聴き逃し録音は、一部（約{round(self._missing_seconds)}秒）を取得できませんでした。",
+                        app_name="rpb",
+                        timeout=10,
+                        speak=True,
+                    )
+                except Exception:
+                    pass
         except RecordingCancelledError as e:
             self.logger.info("Timefree chunked recording cancelled: %s", e)
         except Exception as e:
@@ -1328,24 +1362,13 @@ class RecorderManager:
         program_title=None,
         input_options=None,
     ):
-        """聴き逃し録音: 単一セグメントは通常 Recorder、複数は 300 秒単位の分割 + concat。"""
+        """聴き逃し録音: 300 秒単位の区間を順に取得し、結合する（5分以下の番組は1区間）。
+
+        終わったら録音の一覧から自分で外れるため、終了後もその局が録音中とみなされることはない。
+        """
         if not segments:
             self.last_start_error = "聴き逃し録音のセグメントがありません。"
             return None
-        if len(segments) == 1:
-            url, hdr, sec = segments[0]
-            return self.start_recording(
-                url,
-                output_path,
-                info,
-                end_time,
-                filetype,
-                station_id=station_id,
-                program_title=program_title,
-                recording_seconds=sec,
-                http_headers=hdr,
-                input_options=input_options,
-            )
         try:
             self.last_start_error = ""
             output_path = allocate_unique_output_base(output_path, filetype, self.logger)
@@ -1360,7 +1383,6 @@ class RecorderManager:
                 station_id=station_id,
                 program_title=program_title,
             )
-            handle.start()
             rec_entry = {
                 "recorder": handle,
                 "info": info,
@@ -1377,6 +1399,13 @@ class RecorderManager:
             }
             with self.lock:
                 self.recorders.append(rec_entry)
+            # すぐに終わっても一覧から外せるよう、一覧に入れてから始める
+            try:
+                handle.start()
+            except Exception:
+                with self.lock:
+                    self.recorders = [r for r in self.recorders if r is not rec_entry]
+                raise
             threading.Thread(
                 target=self._schedule_stop,
                 args=(rec_entry, end_time, None),
@@ -1727,6 +1756,14 @@ class RecorderManager:
         self._pop_and_stop_entries(to_stop)
         return len(to_stop)
 
+    def stop_recording_for_schedule(self, schedule_id):
+        """予約から始めた録音を停止する。途切れて再開を待っている録音も、再開を取りやめる"""
+        with self.lock:
+            to_stop = [r for r in self.recorders if r.get("schedule_id") == schedule_id]
+            self.recorders = [r for r in self.recorders if r.get("schedule_id") != schedule_id]
+        self._pop_and_stop_entries(to_stop)
+        return len(to_stop)
+
     def is_duplicate_recording(self, station_id, program_title):
         """同じ放送局・同じ番組の重複録音をチェック"""
         want = normalize_program_title_for_dedup(program_title)
@@ -1929,16 +1966,11 @@ class ScheduleManager:
     def clear_all_schedules(self):
         """すべての予約を削除"""
         with self.lock:
-            # 録音中のスケジュールは録音を停止
-            for schedule in list(self.schedules):
-                if schedule.status == RECORDING_STATUS_RECORDING:
-                    self.recorder_manager.stop_recording_for_program(schedule.station_id, schedule.program_title)
-                    schedule.set_status(RECORDING_STATUS_CANCELLED)
-                    self.logger.info(f"Cancelled recording schedule: {schedule.program_title}")
-
-            # すべてのスケジュールを削除
-            removed_count = len(self.schedules)
+            removed = list(self.schedules)
             self.schedules.clear()
+            recording = [s for s in removed if s.status == RECORDING_STATUS_RECORDING]
+            for schedule in recording:
+                schedule.set_status(RECORDING_STATUS_CANCELLED)
 
             # JSONファイルを削除
             try:
@@ -1950,8 +1982,13 @@ class ScheduleManager:
                 # ファイル削除に失敗した場合は空のファイルを保存
                 self.save_schedules()
 
-            self.logger.info(f"Cleared all schedules: {removed_count} schedules removed")
-            return removed_count
+        # 録音の停止は mark_recording_interrupted で self.lock を取るため、ロックを放してから行う
+        # （持ったまま呼ぶとデッドロックし、画面が固まる）
+        for schedule in recording:
+            self.recorder_manager.stop_recording_for_schedule(schedule.id)
+            self.logger.info(f"Cancelled recording schedule: {schedule.program_title}")
+        self.logger.info(f"Cleared all schedules: {len(removed)} schedules removed")
+        return len(removed)
 
     def mark_recording_interrupted(self, rec_entry):
         """録音管理などから手動停止された予約録音をキャンセル済みにする（完了扱いにしない）。"""
@@ -2002,8 +2039,6 @@ class ScheduleManager:
 
     def cancel_schedule(self, schedule_id):
         """予約をキャンセル（ステータスを更新）。録音中なら該当録音を停止する。"""
-        station_id = None
-        program_title = None
         was_recording = False
         with self.lock:
             for schedule in self.schedules:
@@ -2015,8 +2050,6 @@ class ScheduleManager:
                 ):
                     return False
                 was_recording = schedule.status == RECORDING_STATUS_RECORDING
-                station_id = schedule.station_id
-                program_title = schedule.program_title
                 schedule.set_status(RECORDING_STATUS_CANCELLED)
                 self.save_schedules()
                 self.logger.info(f"Schedule cancelled: {schedule_id}")
@@ -2024,7 +2057,7 @@ class ScheduleManager:
             else:
                 return False
         if was_recording:
-            self.recorder_manager.stop_recording_for_program(station_id, program_title)
+            self.recorder_manager.stop_recording_for_schedule(schedule_id)
         return True
 
     def reactivate_schedule(self, schedule_id):
@@ -2203,6 +2236,12 @@ class ScheduleManager:
                         return
                 if not recorder and last_error is not None:
                     raise last_error
+
+                if recorder and not self._is_schedule_recording(schedule.id):
+                    # 録音を開始している間に、予約が取り消し・削除された
+                    self.logger.info(f"Schedule cancelled while starting; stopping: {schedule.program_title}")
+                    self.recorder_manager.stop_recording_for_schedule(schedule.id)
+                    return
 
                 if recorder:
                     schedule.mark_executed(current_time)
