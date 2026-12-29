@@ -56,7 +56,7 @@ def build_status_rows(status):
 	if status["backfill_total"]:
 		rows.append((
 			_("過去30日間の番組情報"),
-			_("%(total)d件中 %(done)d件 取得済み、%(percent)dパーセント") % {
+			_("%(total)d件中 %(done)d件 取得済み、%(percent)d％") % {
 				"total": status["backfill_total"],
 				"done": status["backfill_done"],
 				# 残りがあるうちに100と表示しないよう、切り捨てる
