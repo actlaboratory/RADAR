@@ -67,10 +67,12 @@ class Dialog(BaseDialog):
 		self.creator = views.ViewCreator.ViewCreator(self.viewMode, self.panel, self.sizer, wx.VERTICAL, 20, style=wx.ALL | wx.EXPAND, margin=20)
 		self.lst, _label = self.creator.listCtrl(_("アカウント情報"), size=(640, 230), sizerFlag=wx.ALL | wx.EXPAND)
 		self.lst.InsertColumn(0, _("項目"), width=200)
-		self.lst.InsertColumn(1, _("内容"), width=420)
+		self.lst.InsertColumn(1, _("内容"), width=480)
 		self.creator.staticText(
-			_("radikoのウェブサイトでプランを変更した場合は、[最新の情報に更新]を押すと反映されます。\n反映されない場合は、いったんログアウトしてから、再度ログインしてください。"),
-			x=640,
+			_("radikoのウェブサイトでプランを変更した場合は、\n[最新の情報に更新]を押すと反映されます。\n反映されない場合は、一度ログアウトしてから、\n再度ログインしてください。"),
+			x=720,
+			proportion=1,
+			sizerFlag=wx.EXPAND|wx.ALL
 		)
 
 		self.creator = views.ViewCreator.ViewCreator(self.viewMode, self.panel, self.sizer, wx.HORIZONTAL, 20, style=wx.ALIGN_RIGHT)
