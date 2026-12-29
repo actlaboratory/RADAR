@@ -87,6 +87,10 @@ RECORDING_END_TIME_BUFFER = 30  # 秒（ラジコの放送時刻と配信時刻�
 RETRY_WAIT_SECONDS = (2, 5, 10, 20, 30)
 # この秒数以上録音できていたら、途切れたときの再試行回数を数え直す
 RETRY_STABLE_RESET_SECONDS = 60
+# radiko の配信を開くときの ffmpeg の入力オプション。
+# エリアフリー用の配信サーバー（si-c-radiko など）は、ffmpeg が既定で付ける Range ヘッダーがあると
+# プレイリストの代わりに「200 OK」という本文を返し、録音を開始できないため、Range を付けさせない
+HLS_INPUT_OPTIONS = ("-http_seekable", "0", "-seekable", "0")
 # 聴き逃し録音の1区間あたりの取得試行回数
 TIMEFREE_CHUNK_MAX_ATTEMPTS = 4
 
@@ -1290,7 +1294,7 @@ class RecorderManager:
                 "recording_seconds": recording_seconds,
                 "stream_url": stream_url,
                 "http_headers": dict(http_headers or {}),
-                "input_options": list(input_options or []),
+                "input_options": list(input_options or HLS_INPUT_OPTIONS),
                 "output_path": output_path,
                 "filetype": filetype,
                 "on_success": on_success,
