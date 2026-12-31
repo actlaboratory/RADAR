@@ -376,7 +376,9 @@ class ProgramSearchDialog(BaseDialog):
         self.search_results.sort(
             key=lambda p: (p.get('date') or '', p.get('start_time') or '')
         )
-        if len(self.search_results) > requested_limit:
+        # 全期間では、一部の日付だけで件数が埋まらないよう、件数を制限せずすべて表示する
+        all_period = not search_criteria.get('date') and include_past_when_no_date
+        if not all_period and len(self.search_results) > requested_limit:
             self.search_results = self.search_results[:requested_limit]
         
         # 検索結果のデバッグ情報
@@ -384,8 +386,8 @@ class ProgramSearchDialog(BaseDialog):
         if self.search_results:
             self.log.debug(f"First result: {self.search_results[0]}")
         
-        # 結果を表示
-        self.display_results()
+        # 結果を表示（全期間では1か月前から始まらないよう、現在に一番近い番組を選んでおく）
+        self.display_results(self._find_nearest_program_index() if all_period else 0)
     
     def _period_scope_labels(self):
         """単一コンボの先頭2件（日付未指定モード）。"""
@@ -507,8 +509,20 @@ class ProgramSearchDialog(BaseDialog):
                 out.append(program)
         return out
     
-    def display_results(self):
-        """検索結果を表示"""
+    def _find_nearest_program_index(self):
+        """検索結果のうち、現在時刻に一番近い番組の位置を返す（放送中の番組が最優先）"""
+        now = datetime.datetime.now()
+
+        def _distance(index):
+            start_dt, end_dt = self._program_start_end_dt_for_filter(self.search_results[index])
+            if start_dt is None:
+                return datetime.timedelta.max
+            return max(start_dt - now, now - end_dt, datetime.timedelta(0))
+
+        return min(range(len(self.search_results)), key=_distance, default=0)
+
+    def display_results(self, initial_index=0):
+        """検索結果を表示し、initial_index の行を選択する"""
         self.result_list.clear()
         
         if not self.search_results:
@@ -521,6 +535,7 @@ class ProgramSearchDialog(BaseDialog):
                 pass
             return
         
+        rows = []
         for program in self.search_results:
             # 時間の表示を整形
             start_time = program.get('start_time', '')
@@ -534,7 +549,6 @@ class ProgramSearchDialog(BaseDialog):
             
             # 日付情報を追加
             date = program.get('date', '')
-            self.log.debug(f"Program date: '{date}' (type: {type(date)})")
             
             if date and len(date) == 8:
                 # YYYYMMDD形式をMM/DD形式に変換
@@ -547,7 +561,7 @@ class ProgramSearchDialog(BaseDialog):
             if formatted_date:
                 station_name = f"[{formatted_date}] {station_name}"
             
-            self.result_list.Append((
+            rows.append((
                 station_name,
                 program.get('title', ''),
                 program.get('performer', ''),
@@ -555,15 +569,18 @@ class ProgramSearchDialog(BaseDialog):
                 end_time
             ))
         
+        # 全期間では1万件を超えることがあるため、1行ずつではなくまとめて追加する
+        self.result_list.extend(rows)
+        
         # 結果数を更新
         count = len(self.search_results)
         self.result_count_label.SetLabel(_(f"検索結果: {count}件"))
         
         if count > 0:
-            self.result_list.Focus(0)
+            self.result_list.Focus(initial_index)
             try:
-                self.result_list.Select(0)
-                self._update_recording_action_buttons(0)
+                self.result_list.Select(initial_index)
+                self._update_recording_action_buttons(initial_index)
                 globalVars.app.say(_(f"結果 {count}件"), interrupt=True)
             except Exception:
                 pass

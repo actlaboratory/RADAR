@@ -108,16 +108,14 @@ class ProgramSearchEngine:
             
             # クエリの構築
             where_clause = " AND ".join(where_conditions) if where_conditions else "1=1"
-            # 日付が指定されていない場合は、LIMITを大幅に増やして
-            # _filter_past_programsで過去の番組を除外した後も十分な結果が得られるようにする
             requested_limit = search_criteria.get('limit', 100)
             if search_criteria.get('date'):
                 # 日付指定時は通常のLIMITを使用
                 query_limit = requested_limit
             else:
-                # 日付未指定時は、未来の番組を十分に取得できるようにLIMITを増やす
-                # 過去の番組を除外した後も十分な結果が得られるようにする
-                query_limit = max(requested_limit * 50, 10000)
+                # 日付未指定時は全件取得する（-1は無制限）。ここで打ち切ると、
+                # 呼び出し側が期間で絞り込んで並べ替える前に、必要な番組が欠けてしまう
+                query_limit = -1
             
             if search_criteria.get('date'):
                 overlap_order = "ORDER BY start_time"

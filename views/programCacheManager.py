@@ -251,9 +251,9 @@ class ProgramCacheManager:
                     query_limit = requested_limit
                     order_clause = "ORDER BY date, start_time"
                 else:
-                    # 日付未指定時は新しい表記日を優先して取得し、呼び出し側の
-                    # 「未来のみ」等の後処理で枯渇しないようにする
-                    query_limit = max(requested_limit * 50, 10000)
+                    # 日付未指定時は全件取得する（-1は無制限）。ここで打ち切ると、
+                    # 呼び出し側が期間で絞り込んで並べ替える前に、必要な番組が欠けてしまう
+                    query_limit = -1
                     order_clause = "ORDER BY date DESC, start_time DESC"
                 
                 query = f'''
