@@ -8,8 +8,14 @@ import threading
 from logging import getLogger
 import constants
 import globalVars
-from tcutil import CalendarUtil
+from tcutil import CalendarUtil, parse_datetime
 from views import programmanager
+from views import premium
+
+# 番組が無かった（放送休止など）ことを記録するメタデータのキー。タイムフリー30の補完で取り直さないため
+EMPTY_STATION_DATE_PREFIX = "empty:"
+# 放送局ごとの収集済みマーカー（値は収集時のラジオ基準日）。中断後の再開時に取得済みの局を飛ばす
+COLLECTED_KEY_PREFIX = "collected:"
 
 class ProgramCacheManager:
     """番組表データのSQLite3キャッシュ管理クラス"""
@@ -125,6 +131,64 @@ class ProgramCacheManager:
                 self.conn.rollback()
                 raise
 
+    def save_date_programs(self, date, stations):
+        """1日分の番組を複数の放送局についてまとめて置き換える（stations: [(放送局ID, 局名, [番組])]）。
+
+        局ごとに確定すると書き込みに時間がかかるため、1つのトランザクションで保存する。
+        番組の無い局（放送休止・404 など）は、取り直さないよう記録する。
+        """
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                for station_id, station_name, programs in stations:
+                    if not programs:
+                        cursor.execute(
+                            "INSERT OR REPLACE INTO cache_metadata (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+                            (f"{EMPTY_STATION_DATE_PREFIX}{station_id}:{date}", date),
+                        )
+                        continue
+                    cursor.execute("DELETE FROM programs WHERE station_id = ? AND date = ?", (station_id, date))
+                    cursor.executemany('''
+                        INSERT INTO programs
+                        (station_id, station_name, title, performer, start_time, end_time, description, date)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ''', [
+                        (
+                            station_id, station_name, program['title'], program['performer'],
+                            program['start_time'], program['end_time'], program['description'], date,
+                        )
+                        for program in programs
+                    ])
+                self.conn.commit()
+                self.log.debug(f"Saved programs of {len(stations)} stations on {date}")
+            except sqlite3.Error as e:
+                self.log.error(f"Failed to save programs on {date}: {e}")
+                self.conn.rollback()
+                raise
+
+    def get_cached_station_dates(self, first_date, last_date):
+        """first_date〜last_date（YYYYMMDD）で、取得済みの (放送局ID, 日付) の集合を返す（番組が無かった日も含む）"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    "SELECT DISTINCT station_id, date FROM programs WHERE date BETWEEN ? AND ?",
+                    (first_date, last_date),
+                )
+                cached = {(row[0], row[1]) for row in cursor.fetchall()}
+                cursor.execute(
+                    "SELECT key FROM cache_metadata WHERE key LIKE ?",
+                    (EMPTY_STATION_DATE_PREFIX + "%",),
+                )
+                for (key,) in cursor.fetchall():
+                    station_id, _sep, date_str = key[len(EMPTY_STATION_DATE_PREFIX):].rpartition(":")
+                    if station_id and first_date <= date_str <= last_date:
+                        cached.add((station_id, date_str))
+                return cached
+            except sqlite3.Error as e:
+                self.log.error(f"Failed to get cached station dates: {e}")
+                return set()
+
     def delete_programs_except_stations(self, station_ids):
         """指定した放送局以外の番組を削除（ログアウト等で対象外になった局のデータを消す）"""
         with self.lock:
@@ -133,6 +197,11 @@ class ProgramCacheManager:
                 placeholders = ",".join("?" for _ in station_ids)
                 cursor.execute(f"DELETE FROM programs WHERE station_id NOT IN ({placeholders})", list(station_ids))
                 deleted_count = cursor.rowcount
+                # 収集済みマーカーも消す。残すと、同じ日に再びログインしたとき、番組を消した局が取得済みとみなされる
+                cursor.execute(
+                    f"DELETE FROM cache_metadata WHERE key LIKE ? AND key NOT IN ({placeholders})",
+                    [COLLECTED_KEY_PREFIX + "%"] + [COLLECTED_KEY_PREFIX + station_id for station_id in station_ids],
+                )
                 self.conn.commit()
                 if deleted_count:
                     self.log.info(f"Deleted {deleted_count} programs of stations no longer listed")
@@ -182,9 +251,9 @@ class ProgramCacheManager:
                     query_limit = requested_limit
                     order_clause = "ORDER BY date, start_time"
                 else:
-                    # 日付未指定時は新しい表記日を優先して取得し、呼び出し側の
-                    # 「未来のみ」等の後処理で枯渇しないようにする
-                    query_limit = max(requested_limit * 50, 10000)
+                    # 日付未指定時は全件取得する（-1は無制限）。ここで打ち切ると、
+                    # 呼び出し側が期間で絞り込んで並べ替える前に、必要な番組が欠けてしまう
+                    query_limit = -1
                     order_clause = "ORDER BY date DESC, start_time DESC"
                 
                 query = f'''
@@ -230,7 +299,8 @@ class ProgramCacheManager:
     def _filter_search_time_window(self, programs):
         """
         番組表の表記日(date=YYYYMMDD)が古すぎる行を除く。
-        ラジオ日付(5時切替)の「今日」から見て7日前の日付より前は除外する。
+        ラジオ日付(5時切替)の「今日」から見て、聴き逃しで聴ける日数（ダブルプランは30日、
+        それ以外は7日）より前の日付は除外する。
         ※ 開始時刻と「現在-7日時刻」を比較すると、同一日の午前番組まで落ちるため日付のみで比較する。
         """
         import datetime as dt
@@ -242,7 +312,7 @@ class ProgramCacheManager:
         if now.hour < 5:
             now -= dt.timedelta(days=1)
         reference_date = now.date()
-        oldest_allowed_date = reference_date - dt.timedelta(days=7)
+        oldest_allowed_date = reference_date - dt.timedelta(days=premium.session.get_timefree_days())
 
         out = []
         for program in programs:
@@ -298,6 +368,28 @@ class ProgramCacheManager:
                 self.log.error(f"Failed to get metadata {key}: {e}")
                 return None
 
+    def get_collected_station_ids(self, base_date_str):
+        """ラジオ基準日 base_date_str の週間の収集が済んでいる放送局IDの集合を返す"""
+        with self.lock:
+            cursor = self.conn.cursor()
+            cursor.execute(
+                "SELECT key FROM cache_metadata WHERE key LIKE ? AND value = ?",
+                (COLLECTED_KEY_PREFIX + "%", base_date_str),
+            )
+            return {row[0][len(COLLECTED_KEY_PREFIX):] for row in cursor.fetchall()}
+
+    def get_last_update_datetime(self):
+        """すべての放送局の週間の収集が最後に完了した日時（パソコンの時刻）。無ければ None"""
+        with self.lock:
+            cursor = self.conn.cursor()
+            cursor.execute("SELECT updated_at FROM cache_metadata WHERE key = 'last_update'")
+            row = cursor.fetchone()
+        if not row or not row[0]:
+            return None
+        # CURRENT_TIMESTAMP は UTC で記録される
+        utc = parse_datetime(row[0], '%Y-%m-%d %H:%M:%S').replace(tzinfo=datetime.timezone.utc)
+        return utc.astimezone().replace(tzinfo=None)
+
     def set_metadata(self, key, value):
         """キャッシュメタデータの値を保存"""
         with self.lock:
@@ -312,8 +404,12 @@ class ProgramCacheManager:
                 self.log.error(f"Failed to set metadata {key}: {e}")
                 self.conn.rollback()
 
-    def cleanup_old_data(self, days=7):
-        """古いデータの削除"""
+    def cleanup_old_data(self, days=premium.TIMEFREE30_DAYS):
+        """古いデータの削除
+
+        過去の番組表は変わらないため、タイムフリー30で聴ける30日前までは、プランにかかわらず残す
+        （ダブルプランになったとき、取り直さずに検索できるようにするため）。
+        """
         with self.lock:
             try:
                 cursor = self.conn.cursor()
@@ -321,6 +417,10 @@ class ProgramCacheManager:
                 cutoff_date = (base_date - datetime.timedelta(days=days)).strftime('%Y%m%d')
                 cursor.execute("DELETE FROM programs WHERE date < ?", (cutoff_date,))
                 deleted_count = cursor.rowcount
+                cursor.execute(
+                    "DELETE FROM cache_metadata WHERE key LIKE ? AND value < ?",
+                    (EMPTY_STATION_DATE_PREFIX + "%", cutoff_date),
+                )
                 self.conn.commit()
                 self.log.info(f"Cleaned up {deleted_count} old program records")
                 return deleted_count
@@ -347,7 +447,7 @@ class ProgramCacheManager:
                 self.log.debug(f"No programs found for date {date}, cache invalid")
                 return False
             
-            last_update_time = datetime.datetime.strptime(last_update[:8], '%Y%m%d')
+            last_update_time = parse_datetime(last_update[:8], '%Y%m%d')
             age = datetime.datetime.now() - last_update_time
             is_valid = age.total_seconds() < (max_age_hours * 3600)
             
@@ -430,8 +530,8 @@ class ProgramCacheManager:
                     return {
                         'start_date': result[0],
                         'end_date': result[1],
-                        'days_available': (datetime.datetime.strptime(result[1], '%Y%m%d') - 
-                                         datetime.datetime.strptime(result[0], '%Y%m%d')).days + 1
+                        'days_available': (parse_datetime(result[1], '%Y%m%d') - 
+                                         parse_datetime(result[0], '%Y%m%d')).days + 1
                     }
                 else:
                     return None
@@ -441,19 +541,24 @@ class ProgramCacheManager:
                 return None
     
     def close(self):
-        """データベース接続を閉じる（複数回呼んでも安全）"""
-        if not self.conn:
-            self.log.info("Program cache DB: connection already closed path=%s", self.db_path)
-            return
-        path = self.db_path
-        try:
-            self.conn.close()
-            self.log.info("Program cache DB: sqlite connection closed path=%s", path)
-        except Exception as e:
-            self.log.error("Program cache DB: failed to close path=%s error=%s", path, e)
-            raise
-        finally:
-            self.conn = None
+        """データベース接続を閉じる（複数回呼んでも安全）
+
+        別スレッドが読み書きしている最中に閉じると、sqlite の中でアクセス違反になりプロセスごと落ちる。
+        ロックを取り、実行中の処理が終わるのを待ってから閉じる。
+        """
+        with self.lock:
+            if not self.conn:
+                self.log.info("Program cache DB: connection already closed path=%s", self.db_path)
+                return
+            path = self.db_path
+            try:
+                self.conn.close()
+                self.log.info("Program cache DB: sqlite connection closed path=%s", path)
+            except Exception as e:
+                self.log.error("Program cache DB: failed to close path=%s error=%s", path, e)
+                raise
+            finally:
+                self.conn = None
     
     def __del__(self):
         """デストラクタ"""

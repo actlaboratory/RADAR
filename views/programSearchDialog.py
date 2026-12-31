@@ -18,6 +18,7 @@ from views.programSearchEngine import ProgramSearchEngine
 from views.programDataCollector import ProgramDataCollector
 from views.databaseUpdateProgress import DatabaseUpdateProgress
 from views import programmanager
+from views import premium
 from views import radioManager
 from searchHistoryManager import SearchHistoryManager
 from recorder import (
@@ -29,7 +30,7 @@ from recorder import (
     get_file_type_from_config,
 )
 from notification_util import notify as notification_notify
-from tcutil import CalendarUtil
+from tcutil import CalendarUtil, parse_datetime
 
 class ProgramSearchDialog(BaseDialog):
     """番組検索ダイアログ"""
@@ -220,7 +221,7 @@ class ProgramSearchDialog(BaseDialog):
             for ds in date_strings:
                 ymd = clutl.transform_date(ds)
                 try:
-                    dt = datetime.datetime.strptime(ymd, '%Y%m%d')
+                    dt = parse_datetime(ymd, '%Y%m%d')
                     date_str = dt.strftime('%Y/%m/%d')
                 except ValueError:
                     date_str = f"{ds}"
@@ -244,7 +245,7 @@ class ProgramSearchDialog(BaseDialog):
                 date_options = []
                 for ds in date_strings:
                     ymd = clutl.transform_date(ds)
-                    dt = datetime.datetime.strptime(ymd, '%Y%m%d')
+                    dt = parse_datetime(ymd, '%Y%m%d')
                     date_options.append(f"{dt.strftime('%Y/%m/%d')} ({ymd})")
                 self._base_date_options = list(date_options)
                 self._apply_date_options()
@@ -375,7 +376,9 @@ class ProgramSearchDialog(BaseDialog):
         self.search_results.sort(
             key=lambda p: (p.get('date') or '', p.get('start_time') or '')
         )
-        if len(self.search_results) > requested_limit:
+        # 全期間では、一部の日付だけで件数が埋まらないよう、件数を制限せずすべて表示する
+        all_period = not search_criteria.get('date') and include_past_when_no_date
+        if not all_period and len(self.search_results) > requested_limit:
             self.search_results = self.search_results[:requested_limit]
         
         # 検索結果のデバッグ情報
@@ -383,8 +386,8 @@ class ProgramSearchDialog(BaseDialog):
         if self.search_results:
             self.log.debug(f"First result: {self.search_results[0]}")
         
-        # 結果を表示
-        self.display_results()
+        # 結果を表示（全期間では1か月前から始まらないよう、現在に一番近い番組を選んでおく）
+        self.display_results(self._find_nearest_program_index() if all_period else 0)
     
     def _period_scope_labels(self):
         """単一コンボの先頭2件（日付未指定モード）。"""
@@ -506,8 +509,20 @@ class ProgramSearchDialog(BaseDialog):
                 out.append(program)
         return out
     
-    def display_results(self):
-        """検索結果を表示"""
+    def _find_nearest_program_index(self):
+        """検索結果のうち、現在時刻に一番近い番組の位置を返す（放送中の番組が最優先）"""
+        now = datetime.datetime.now()
+
+        def _distance(index):
+            start_dt, end_dt = self._program_start_end_dt_for_filter(self.search_results[index])
+            if start_dt is None:
+                return datetime.timedelta.max
+            return max(start_dt - now, now - end_dt, datetime.timedelta(0))
+
+        return min(range(len(self.search_results)), key=_distance, default=0)
+
+    def display_results(self, initial_index=0):
+        """検索結果を表示し、initial_index の行を選択する"""
         self.result_list.clear()
         
         if not self.search_results:
@@ -520,6 +535,7 @@ class ProgramSearchDialog(BaseDialog):
                 pass
             return
         
+        rows = []
         for program in self.search_results:
             # 時間の表示を整形
             start_time = program.get('start_time', '')
@@ -533,7 +549,6 @@ class ProgramSearchDialog(BaseDialog):
             
             # 日付情報を追加
             date = program.get('date', '')
-            self.log.debug(f"Program date: '{date}' (type: {type(date)})")
             
             if date and len(date) == 8:
                 # YYYYMMDD形式をMM/DD形式に変換
@@ -546,7 +561,7 @@ class ProgramSearchDialog(BaseDialog):
             if formatted_date:
                 station_name = f"[{formatted_date}] {station_name}"
             
-            self.result_list.Append((
+            rows.append((
                 station_name,
                 program.get('title', ''),
                 program.get('performer', ''),
@@ -554,15 +569,18 @@ class ProgramSearchDialog(BaseDialog):
                 end_time
             ))
         
+        # 全期間では1万件を超えることがあるため、1行ずつではなくまとめて追加する
+        self.result_list.extend(rows)
+        
         # 結果数を更新
         count = len(self.search_results)
         self.result_count_label.SetLabel(_(f"検索結果: {count}件"))
         
         if count > 0:
-            self.result_list.Focus(0)
+            self.result_list.Focus(initial_index)
             try:
-                self.result_list.Select(0)
-                self._update_recording_action_buttons(0)
+                self.result_list.Select(initial_index)
+                self._update_recording_action_buttons(initial_index)
                 globalVars.app.say(_(f"結果 {count}件"), interrupt=True)
             except Exception:
                 pass
@@ -611,7 +629,8 @@ class ProgramSearchDialog(BaseDialog):
 
         base = self._get_radio_base_date()
         past_entries = []
-        for days in range(7, 0, -1):
+        # ダブルプラン（タイムフリー30）なら過去30日、それ以外は過去7日
+        for days in range(premium.session.get_timefree_days(), 0, -1):
             d = base - datetime.timedelta(days=days)
             past_entries.append(_format_option(d))
         return past_entries
@@ -786,6 +805,8 @@ class ProgramSearchDialog(BaseDialog):
                 }
                 rm.play(stid, progs, program_info=program_info)
                 return
+            if not self._check_timefree_allowed(stid, start_dt):
+                return
             title = program.get("title", "")
             station_name = program.get("station_name", "")
             announce = f"聴き逃し再生: {station_name} {title}"
@@ -836,6 +857,8 @@ class ProgramSearchDialog(BaseDialog):
             if not stid:
                 simpleDialog.errorDialog(_("放送局情報がありません。"))
                 return
+            if not self._check_timefree_allowed(stid, start_dt):
+                return
             title = program.get("title", "")
             station_name = program.get("station_name", "")
             rh = getattr(globalVars.app.hMainView, "recording_handler", None)
@@ -857,6 +880,16 @@ class ProgramSearchDialog(BaseDialog):
         except Exception as e:
             self.log.error(f"on_record_timefree: {e}")
             simpleDialog.errorDialog(_("聴き逃し録音に失敗しました。") + f"\n{e}")
+
+    def _check_timefree_allowed(self, stid, start_dt):
+        """番組を聴き逃しで再生・録音できるか確かめ、できなければ理由を知らせて False を返す"""
+        try:
+            programmanager.check_timefree_program(stid, start_dt)
+        except premium.TimefreeUnavailable as e:
+            self.log.info(f"timefree not available: station={stid}, start={start_dt}, reason={e.kind}")
+            simpleDialog.errorDialog(e.message)
+            return False
+        return True
 
     def _begin_recording_preparation(self, announce_text):
         """録音の準備（通信）を始めてよいか。準備中なら知らせて False を返す"""
